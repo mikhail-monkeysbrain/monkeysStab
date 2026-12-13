@@ -1,441 +1,707 @@
-# monkeysStab
+# MonkeysStab — Radxa ROCK 5C
 
-Минимальный рабочий репозиторий JT-Zero Optical Flow для Raspberry Pi 5 + OV9281 + TF-Luna + ArduPilot.
+## 1. Назначение ветки radxa
 
-## Что это
+Порт MonkeysStab на Radxa ROCK 5C (RK3588, ARM64).
 
-Текущий рабочий контур:
+Дата фиксации рабочей конфигурации: 13.12.2026.
 
-```text
-OV9281 USB -> Optical Flow -> MAVLink OPTICAL_FLOW -> ArduPilot EKF3
-TF-Luna    -> DISTANCE_SENSOR ---------------------> ArduPilot
-```
+Компоненты:
 
-Проект отделён от старого jtzero-kimera/Kimera-VIO контура. Старый `ground_motion_live_v2_v3_ab.cpp` больше не является исходной зависимостью: захват OV9281, TF-Luna и загрузка калибровки вынесены в `src/runtime.hpp`. Исторические Kimera/VIO/stereo датасеты в этот репозиторий не перенесены. В production source пока сохранены актуальные flight-диагностики и GUI, которые нужны для текущей проверки поведения системы.
+- C++ Optical Flow runtime;
+- Virtual Rangefinder;
+- MAVLink router;
+- Web UI;
+- SmartAudio V2.1;
+- RC10 — управление частотой VTX;
+- RC11 — управление мощностью VTX;
+- OSD-индикация JTVTX;
+- systemd-автозагрузка.
 
-## Текущее оборудование
+## 2. Проверенное окружение
 
-- Raspberry Pi 5
-- OV9281 USB, 640x480 MJPG
-- TF-Luna: `/dev/ttyAMA2`
-- MatekH743 / ArduCopter 4.7.1: `/dev/ttyAMA0`, 460800
-- камера по стабильному by-id:
-  `/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam_OV9281_USB_Camera_UC762-video-index0`
+| Компонент | Значение |
+|---|---|
+| SBC | Radxa ROCK 5C |
+| SoC | RK3588 |
+| ОС | Debian 12 Bookworm |
+| Kernel | 6.1.43-15-rk2312 |
+| Архитектура | aarch64 |
+| OpenCV | 4.6.0 |
+| C++ | C++17 |
+| Пользователь сервиса | vio |
+| Web UI | TCP 8080 |
+| MAVLink router | TCP 5760 |
+| Mission Planner | UDP 14550 |
+| Python | 3.11 |
+| Pymavlink | 2.4.50 |
 
-## Текущая геометрия временного монтажа
+Проверенный образ: Debian Bookworm KDE для ROCK 5C.
 
-В координатах ArduPilot FRD (вперёд / вправо / вниз), относительно FC IMU:
+Другие образы и версии ядра требуют отдельной проверки.
 
-```text
-OV9281:  X=+0.0625 m  Y=0  Z=+0.0500 m
-TF-Luna: X=+0.0855 m  Y=0  Z=+0.0550 m
-```
+## 3. Интерфейсы оборудования
 
-TF-Luna находится на 23 мм впереди OV9281 и примерно на 5 мм ниже её оптического центра.
+| Назначение | Интерфейс |
+|---|---|
+| Corvon CV50 | /dev/ttyS6 |
+| Flight Controller | /dev/ttyS8, 460800 baud |
+| VTX SmartAudio | GPIO1_B5, физический Pin 22 |
+| VTX pinmux | UART7-M2 |
+| Камера | USB V4L2 |
 
-## GUI настройки геометрии датчиков
+VTX RUSH MAX SOLO подключён к Pin 22 через
+последовательный резистор 1 кОм и общий GND.
 
-Положение OV9281 и TF-Luna задаётся через отдельную **GUI-утилиту** (графическое окно):
+Базовый pinmux — UART7-M2. Проверенная версия SmartAudio
+временно переводит Pin 22 в GPIO и выполняет программную
+передачу и приём. После транзакции исходный pinmux
+восстанавливается.
 
-```bash
-cd ~/Desktop/monkeysStab
-git pull --ff-only
-bash scripts/geometry_gui.sh
-```
+Аппаратный UART7 TX/RX для SmartAudio в этой версии
+не используется. Pin 33 не подключается к VTX.
 
-Утилита сама подключается к FC (полётному контроллеру) по MAVLink. По умолчанию:
+IRC Tramp пока не портирован на RK3588.
 
-```text
-FC:     /dev/ttyAMA0
-baud:   460800
-sysid:  1
-compid: 1
-```
+## 4. Подготовка чистого образа
 
-В окне вводятся координаты **оптического центра** камеры и дальномера в миллиметрах относительно центра IMU полётного контроллера.
+Выполнять от административного пользователя Radxa.
 
-Используется система координат FRD:
-
-```text
-X +  вперёд
-X -  назад
-Y +  вправо
-Y -  влево
-Z +  вниз
-Z -  вверх
-```
-
-Кнопка **«ПРОЧИТАТЬ ИЗ FC»** читает текущие:
-
-```text
-FLOW_POS_X
-FLOW_POS_Y
-FLOW_POS_Z
-RNGFND1_POS_X
-RNGFND1_POS_Y
-RNGFND1_POS_Z
-```
-
-и показывает их в миллиметрах.
-
-Кнопка **«ЗАПИСАТЬ В FC»**:
-
-1. переводит введённые миллиметры в метры;
-2. показывает подтверждение со всеми шестью координатами;
-3. записывает `FLOW_POS_X/Y/Z` и `RNGFND1_POS_X/Y/Z` непосредственно в ArduPilot через MAVLink;
-4. ждёт подтверждение `PARAM_VALUE` от FC для каждого параметра;
-5. повторно читает все шесть параметров и проверяет, что FC действительно сохранил заданные значения;
-6. после успешной проверки обновляет локальный `config/mount_geometry.json`;
-7. обновляет положение камеры в `config/ov9281_current_mount.yaml`.
-
-Таким образом FC и конфигурация `monkeysStab` остаются синхронизированы, и следующий `scripts/run.sh` проверяет именно те значения, которые были записаны через GUI.
-
-**Запись геометрии выполнять при DISARMED (моторы выключены).** После изменения параметров перед следующим flight-тестом рекомендуется перезагрузить FC.
-
-Утилита также показывает разнос TF-Luna относительно OV9281 по X/Y/Z.
-
-## GUI настройки критических параметров FC
-
-Критические параметры полётного контроллера настраиваются отдельной GUI-утилитой:
-
-```bash
-cd ~/Desktop/monkeysStab
-git pull --ff-only
-bash scripts/fc_setup_gui.sh
-```
-
-Утилита подключается к FC по MAVLink, читает текущие значения, показывает их и позволяет применить согласованный профиль monkeysStab.
-
-Она управляет следующими группами параметров:
-
-- **EKF3**: `AHRS_EKF_TYPE`, `EK3_ENABLE`, `EK3_SRC1_POSXY`, `EK3_SRC1_VELXY`, `EK3_SRC1_POSZ`, `EK3_SRC1_VELZ`, `EK3_SRC1_YAW`, `EK3_SRC_OPTIONS`;
-- **Optical Flow**: `FLOW_TYPE`, `FLOW_OPTIONS`, `FLOW_ORIENT_YAW`, `FLOW_FXSCALER`, `FLOW_FYSCALER`, `EK3_FLOW_DELAY`, `EK3_FLOW_MAX`;
-- **дальномер**: `RNGFND1_TYPE`, `RNGFND1_ORIENT`, `RNGFND1_MIN`, `RNGFND1_MAX`;
-- **компас**: `COMPASS_ENABLE`, `COMPASS_USE`;
-- геометрия `FLOW_POS_*` и `RNGFND1_POS_*` остаётся в отдельном Geometry GUI, который можно открыть кнопкой из этой утилиты.
-
-Для текущей безподвесной системы профиль фиксирует:
-
-```text
-AHRS_EKF_TYPE = 3
-EK3_ENABLE = 1
-
-FLOW_TYPE = 5             # MAVLink
-VISO_TYPE = 0             # VisualOdometry отключён: monkeysStab отправляет OPTICAL_FLOW, не VISION/ODOMETRY
-FLOW_OPTIONS = 0          # камера жёстко закреплена
-FLOW_ORIENT_YAW = 0
-FLOW_FXSCALER = 0
-FLOW_FYSCALER = 0
-EK3_FLOW_DELAY = 0
-
-RNGFND1_TYPE = 10         # MAVLink DISTANCE_SENSOR
-RNGFND1_ORIENT = 25       # вниз
-RNGFND1_MIN = 0.10 m
-RNGFND1_MAX = 7.0 m
-
-EK3_SRC1_POSXY = 0        # None
-EK3_SRC1_VELXY = 5        # OpticalFlow
-EK3_SRC1_VELZ = 0         # None
-EK3_SRC_OPTIONS = 0
-```
-
-В GUI отдельно выбираются:
-
-- источник Z: **RangeFinder** или **Baro**;
-- режим компаса/yaw: **компас используется для yaw**, **компас включён только для диагностики**, либо **компас полностью отключён**.
-
-Если выбран компас как источник курса, утилита согласованно выставляет `COMPASS_ENABLE=1`, `COMPASS_USE=1`, `EK3_SRC1_YAW=1`. Если компас не используется для курса, `EK3_SRC1_YAW=0`.
-
-**`EK3_SRC1_YAW=6` (ExternalNav yaw) в этой утилите намеренно недоступен.** Текущий Optical Flow не имеет независимого источника yaw (курса), поэтому возвращать yaw FC обратно как ExternalNav yaw нельзя.
-
-### Компас: влияние и опциональность
-
-Компас **не является обязательным датчиком для базовой работы текущего monkeysStab Optical Flow-контура**. OV9281 измеряет горизонтальное движение относительно поверхности, TF-Luna измеряет расстояние до поверхности, а IMU/гироскопы FC отслеживают быстрые изменения ориентации аппарата.
-
-Поэтому для короткого относительного удержания точки возможна работа без магнитного компаса:
-
-```text
-COMPASS_ENABLE = 0
-COMPASS_USE = 0
-EK3_SRC1_YAW = 0
-```
-
-Что меняется без компаса: FC не получает независимую абсолютную привязку курса к магнитному северу. Гироскоп продолжает измерять поворот аппарата, но его небольшая ошибка может постепенно накапливаться. Поэтому оценка yaw (курса — направления, куда смотрит нос аппарата) со временем может дрейфовать.
-
-Практическое следствие:
-
-- для текущей отладки и коротких тестов удержания позиции компас **опционален**;
-- для длительного полёта нужно отдельно проверить скорость дрейфа yaw без компаса;
-- если дрейф окажется неприемлемым, компас можно включить как независимую абсолютную привязку курса;
-- включение компаса не заменяет Optical Flow и не исправляет ошибки измерения X/Y камерой; оно в первую очередь влияет на оценку направления аппарата;
-- `EK3_SRC1_YAW=6` (ExternalNav yaw — курс от внешней навигации) для текущего monkeysStab запрещён, потому что Optical Flow независимый yaw не измеряет.
-
-GUI поэтому предоставляет три режима: компас используется для yaw; компас включён, но не участвует в yaw; компас полностью отключён. Выбор режима является частью конкретного FC-профиля и сохраняется в `config/fc_profile.json`.
-
-После нажатия **«ПРИМЕНИТЬ ПРОФИЛЬ»** утилита:
-
-1. показывает все ключевые изменения перед записью;
-2. записывает параметры в FC через MAVLink;
-3. ждёт подтверждение `PARAM_VALUE`;
-4. повторно читает параметры и проверяет их;
-5. сохраняет подтверждённый профиль в `config/fc_profile.json`.
-
-`scripts/run.sh` перед каждым запуском сверяет FC с `config/fc_profile.json`. Если критический параметр отличается, запуск останавливается.
-
-Запись выполнять при **DISARMED (моторы выключены)**. После изменения критических параметров FC нужно перезагрузить.
-
-## Проверенная конфигурация EKF3
-
-```text
-FLOW_TYPE=5
-VISO_TYPE=0
-FLOW_OPTIONS=0
-FLOW_ORIENT_YAW=0
-FLOW_FXSCALER=0
-FLOW_FYSCALER=0
-EK3_FLOW_DELAY=0
-EK3_SRC1_POSXY=0
-EK3_SRC1_VELXY=5
-EK3_SRC1_POSZ=2
-EK3_SRC1_VELZ=0
-EK3_SRC1_YAW=0
-```
-
-`EK3_SRC1_VELXY=5` означает OpticalFlow (горизонтальная скорость берётся из оптического потока).
-
-`EK3_SRC1_POSZ=2` означает RangeFinder (вертикальная позиция в текущем стендовом профиле использует дальномер). На резких перепадах поверхности это значение нужно интерпретировать осторожно: TF-Luna измеряет расстояние до текущей поверхности, а не абсолютную высоту аппарата в помещении.
-
-`EK3_SRC1_YAW=0` оставлять без ExternalNav yaw: Optical Flow не имеет независимого источника курса.
-
-## Текущий профиль камеры
-
-- `focal_scale = 0.931`
-- feature ROI (рабочая область поиска точек) = `0.20 0.32 0.80 0.90`
-- max features = `500`
-- разрешение = `640x480`
-
-Параметры камеры находятся в `config/ov9281_current_mount.yaml`.
-
-## Зависимости
-
-Ниже перечислены зависимости, необходимые для сборки и запуска текущего `monkeysStab`.
-
-### Системные пакеты
+Установить Git и необходимые базовые инструменты:
 
 ```bash
 sudo apt update
-sudo apt install -y \
-  build-essential \
-  g++ \
-  pkg-config \
-  libopencv-dev \
-  python3 \
-  python3-tk \
-  git
+sudo apt install -y git sudo curl ca-certificates
 ```
 
-Назначение:
-
-- **build-essential** — базовый набор средств сборки C/C++, включая `make` и системные заголовки.
-- **g++** — компилятор C++. Проект собирается в режиме C++17.
-- **pkg-config** — сообщает скриптам сборки пути к заголовкам и библиотекам OpenCV.
-- **libopencv-dev** — OpenCV 4. Используются Core, Image Processing, Video/Optical Flow, Calibration, Image Codecs и HighGUI.
-- **python3** — используется read-only preflight-проверками и утилитой геометрии.
-- **python3-tk** — Tkinter, графический интерфейс утилиты ввода положения камеры и дальномера.
-- **git** — нужен для получения проекта и автоматической загрузки зафиксированной версии MAVLink headers.
-
-### MAVLink C headers
-
-Для обмена с ArduPilot нужны MAVLink C headers с dialect `ardupilotmega` (набором сообщений ArduPilot). Они не требуют старый Kimera-VIO.
-
-Если подходящих системных headers нет, `scripts/smoke_build.sh` и `scripts/run.sh` автоматически вызывают `scripts/bootstrap_dependencies.sh`. Он загружает официальные MAVLink C headers в `third_party/mavlink/`.
-
-Зафиксированная ревизия:
-
-```text
-mavlink/c_library_v2
-commit 04fffaab116486ffdf7501c37a3f7393eb7beffc
-```
-
-Порядок поиска MAVLink:
-
-```text
-1. $MAVLINK_ROOT, если задан вручную
-2. <репозиторий>/third_party/mavlink
-3. /usr/local/include/mavlink/v2.0
-4. /usr/include/mavlink/v2.0
-5. автоматическая загрузка в third_party/mavlink
-```
-
-`/home/vio/Kimera-VIO/third_party/mavlink` больше не используется и не является зависимостью проекта.
-
-### OpenCV
-
-Текущий C++ код использует OpenCV 4:
-
-```text
-opencv_core
-opencv_imgproc
-opencv_video
-opencv_calib3d
-opencv_imgcodecs
-opencv_highgui
-```
-
-Сборочные флаги и библиотеки берутся автоматически через `pkg-config --cflags opencv4` и `pkg-config --libs opencv4`. При наличии `libopencv-dev` отдельно устанавливать эти модули обычно не требуется.
-
-### Linux API, входящие в систему
-
-Дополнительные сторонние библиотеки для следующих функций не нужны: V4L2 (Video4Linux2 — стандартный Linux-интерфейс камеры) для OV9281; POSIX serial/termios (стандартный Linux-интерфейс последовательного порта) для TF-Luna и FC; `poll`, `mmap` и `pthread` для ожидания данных, отображения буферов камеры в память и фоновых потоков. Они предоставляются Linux/glibc и системными заголовками Raspberry Pi OS.
-
-### Аппаратные интерфейсы, ожидаемые проектом
-
-```text
-OV9281 USB       -> V4L2, 640x480 MJPG
-TF-Luna          -> /dev/ttyAMA2, 115200
-MatekH743 / FC   -> /dev/ttyAMA0, 460800
-```
-
-По умолчанию OV9281 ищется по стабильному USB `by-id`, указанному выше. Пути можно переопределить переменными `MONKEYS_CAMERA`, `MONKEYS_LUNA` и `MONKEYS_FC`.
-
-### Что НЕ является зависимостью
-
-Для текущего `monkeysStab` не нужны Kimera-VIO, GTSAM, ROS/ROS 2, старый `jtzero-kimera`, stereo-код OV9281/OV5647, libcamera (production OV9281 работает через USB/V4L2), старые MOVE500/VIO диагностические программы и датасеты.
-
-### Быстрая проверка окружения
+Создать пользователя vio, если он отсутствует:
 
 ```bash
-cd ~/Desktop/monkeysStab
-bash scripts/smoke_build.sh
+id vio >/dev/null 2>&1 || sudo useradd -m -s /bin/bash vio
+sudo usermod -aG dialout,video vio
 ```
 
-Успешная проверка заканчивается строкой `BUILD PASS: /tmp/monkeysstab_optical_flow_buildcheck`. Она подтверждает наличие всех компиляционных зависимостей. Камера, TF-Luna и FC при `smoke_build` не открываются.
-
-## Проверка сборки
-
-После `git pull` сначала можно проверить только компиляцию, не открывая устройства и не отправляя MAVLink:
+Скачать исходники:
 
 ```bash
-cd ~/monkeysStab
-bash scripts/smoke_build.sh
+sudo -u vio -H git clone \
+    --branch radxa \
+    --single-branch \
+    https://github.com/mikhail-monkeysbrain/monkeysStab.git \
+    /home/vio/monkeysStab_radxa
+
+cd /home/vio/monkeysStab_radxa
 ```
 
-Ожидаемый результат:
+## 5. Настройка Device Tree
 
-```text
-BUILD PASS: /tmp/monkeysstab_optical_flow_buildcheck
-```
-
-## Запуск
+Открыть утилиту настройки Radxa:
 
 ```bash
-cd ~/monkeysStab
-bash scripts/run.sh
+sudo rsetup
 ```
 
-Launcher (скрипт запуска):
+Активировать UART overlays:
 
-1. только читает геометрию и ключевые параметры FC;
-2. останавливается при несовместимой конфигурации;
-3. собирает рабочий C++ binary;
-4. запускает GUI;
-5. не ARM-ит FC и не переключает flight mode.
+- UART6-M1;
+- UART7-M2;
+- UART8-M0.
 
-SPACE в GUI — принять текущую оценку FC за новую точку 0.
-
-### Сброс HOME/0 с пульта
-
-Во время работы monkeysStab входы **RC6**, **RC8** и **RC10** используются как аппаратная кнопка
-сброса рабочей опорной точки:
-
-- переход RC6 **или** RC8 **или** RC10 выше **1700 мкс** принимает текущую позицию за `0/0/0`;
-- новое событие разрешается после возврата **всех трёх** каналов ниже **1500 мкс**;
-- удержание кнопки не вызывает повторных сбросов;
-- очищаются web-траектория и RAW Optical Flow reference;
-- при включённом локальном GUI его HOME/0 сбрасывается тем же событием;
-- читается именно MAVLink `RC_CHANNELS` (входы приёмника), а не `SERVO_OUTPUT_RAW`.
-
-Это **не** сбрасывает EKF origin ArduPilot и не меняет внутренний PosHold/Loiter target FC.
-
-Q / ESC — завершить программу.
-
-## Mission Planner через Wi-Fi
-
-Штатная архитектура теперь использует один процесс-router как единственного владельца физического UART FC:
+На проверенном образе эти overlays находятся в:
 
 ```text
-MatekH743
-   ↕ /dev/ttyAMA0 @ 460800
-Raspberry Pi 5 / MAVLink router
-   ├── TCP 127.0.0.1:5760  <-> monkeysStab
-   └── UDP 14550 over Wi-Fi <-> Mission Planner
+/boot/dtbo/rk3588-uart6-m1.dtbo
+/boot/dtbo/rk3588-uart7-m2.dtbo
+/boot/dtbo/rk3588-uart8-m0.dtbo
 ```
 
-Это устраняет конфликт, который возник бы, если бы `monkeysStab` и отдельная программа телеметрии одновременно читали `/dev/ttyAMA0`. Все локальные утилиты проекта теперь по умолчанию подключаются к `tcp://127.0.0.1:5760`, а физический UART открывает только router.
-
-### Полный штатный запуск
+Проверить их наличие:
 
 ```bash
-cd ~/Desktop/monkeysStab
-git pull --ff-only
-bash scripts/run_system.sh
+ls -l /boot/dtbo/rk3588-uart{6-m1,7-m2,8-m0}.dtbo
+grep fdtoverlays /boot/extlinux/extlinux.conf
 ```
 
-`run_system.sh`:
-
-1. проверяет, работает ли локальный MAVLink router;
-2. если нет — запускает его на `/dev/ttyAMA0 @ 460800`;
-3. выводит IP-адреса Raspberry Pi и UDP-порт для Mission Planner;
-4. запускает обычные geometry/FC preflight-проверки через локальный TCP;
-5. запускает Optical Flow publisher и GUI;
-6. оставляет Mission Planner подключённым параллельно через Wi-Fi.
-
-Mission Planner подключается как:
+Проверенная строка загрузчика:
 
 ```text
-UDPCl -> <IP Raspberry Pi>:14550
+fdtoverlays /boot/dtbo/rk3588-uart8-m0.dtbo /boot/dtbo/rk3588-uart6-m1.dtbo /boot/dtbo/rk3588-uart7-m2.dtbo
 ```
 
-Например:
+Если требуется ручное добавление overlays, предварительно
+сохранить резервную копию extlinux.conf и не удалять
+остальные используемые overlays.
 
-```text
-UDPCl -> 192.168.1.57:14550
-```
-
-USB между Windows PC и FC для этого не нужен. Канал двусторонний: Mission Planner получает телеметрию и может отправлять MAVLink-команды/параметры обратно FC.
-
-### Только Wi-Fi телеметрия, без Optical Flow
-
-Для отдельной проверки маршрута FC ↔ RPi ↔ Mission Planner:
+После настройки перезагрузить ROCK 5C:
 
 ```bash
-bash scripts/run_mavlink_wifi.sh
+sudo reboot
 ```
 
-При запуске router сам печатает обнаруженные IPv4-адреса Raspberry Pi и готовые строки подключения `UDPCl -> IP:14550`.
+Проверить интерфейсы:
 
-### Локальный MAVLink endpoint
+```bash
+ls -l /dev/ttyS6 /dev/ttyS7 /dev/ttyS8
+```
 
-Внутренний endpoint проекта:
+## 6. Автоматическая установка и компиляция
+
+Установщик предназначен для чистого образа, на котором
+производственный runtime ещё не запущен.
+
+```bash
+cd /home/vio/monkeysStab_radxa
+sudo bash deploy/radxa/install.sh
+```
+
+Установщик:
+
+1. Устанавливает системные зависимости.
+2. Загружает MAVLink C headers.
+3. Компилирует нативный C++ runtime для aarch64.
+4. Компилирует fc_control.
+5. Компилирует SmartAudio backend RK3588.
+6. Устанавливает привилегированные помощники.
+7. Создаёт Python venv для OSD.
+8. Устанавливает JTVTX sender.
+9. Настраивает общий transaction lock.
+10. Устанавливает systemd unit.
+
+Установщик не запускает полётный runtime самостоятельно.
+
+## 7. Компиляция и запуск кешированного полётного рантайма
+
+### 7.1. Установка зависимостей на чистом образе Radxa
+
+Проверенное окружение: Debian 12 Bookworm, ARM64,
+RK3588, OpenCV 4.6.0.
+
+```bash
+sudo apt-get update
+
+sudo apt-get install -y \
+    build-essential g++ pkg-config libopencv-dev \
+    git curl ca-certificates sudo util-linux \
+    python3 python3-venv python3-serial \
+    python3-opencv python3-numpy python3-tk \
+    v4l-utils gpiod device-tree-compiler
+```
+
+### 7.2. Создание пользователя
+
+Если пользователь vio ещё не существует:
+
+```bash
+sudo adduser vio
+sudo usermod -aG dialout,video vio
+```
+
+### 7.3. Скачивание проекта
+
+Если репозиторий ещё не клонирован:
+
+```bash
+sudo -u vio -H git clone \
+    --branch radxa --single-branch \
+    https://github.com/mikhail-monkeysbrain/monkeysStab.git \
+    /home/vio/monkeysStab_radxa
+
+cd /home/vio/monkeysStab_radxa
+```
+
+### 7.4. Загрузка зависимостей MAVLink
+
+```bash
+cd /home/vio/monkeysStab_radxa
+
+sudo -u vio -H bash scripts/bootstrap_dependencies.sh
+```
+
+### 7.5. Компиляция кешированных бинарников
+
+```bash
+sudo -u vio -H bash deploy/radxa/build_runtime.sh
+```
+
+Скрипт автоматически компилирует оба варианта.
+
+| Вариант | Бинарник |
+|---|---|
+| Standard | build/runtime_cache/monkeysstab_optical_flow |
+| VA Shadow | build/runtime_cache/monkeysstab_optical_flow_va_v01 |
+
+Проверка:
+
+```bash
+ls -lh build/runtime_cache/
+
+sha256sum \
+    build/runtime_cache/monkeysstab_optical_flow \
+    build/runtime_cache/monkeysstab_optical_flow_va_v01
+```
+
+### 7.6. Эталонные контрольные суммы
+
+На рабочей ROCK 5C 13.12.2026 подтверждено побайтовое
+совпадение обоих пересобранных бинарников с рабочим кешем.
+
+Standard:
 
 ```text
-tcp://127.0.0.1:5760
+662a8ad1bf70fb5b5439fff4e53d5bfe24bc70213bc9688c88e86bd8cdfaa428
 ```
 
-Его используют `scripts/run.sh`, geometry audit, FC preflight, Geometry GUI и Critical FC Setup GUI. Если router уже запущен, эти программы можно запускать параллельно, не открывая `/dev/ttyAMA0` повторно.
-
-При необходимости прямой UART всё ещё можно явно задать переменной `MONKEYS_FC=/dev/ttyAMA0`, но в штатной Wi-Fi архитектуре это делать не нужно.
-
-## Логи
-
-Каждый запуск создаёт каталог:
+VA Shadow:
 
 ```text
-~/monkeysStab_runs/YYYYMMDD_HHMMSS_OPTICAL_FLOW/
+a3e4a0ab63f9275052ac99cf2607c7ff7e2d0e0588d40a96bb75ed1e72a43b61
 ```
 
-с `optical_flow_mavlink.csv` и `build.log`.
+При использовании других версий GCC, библиотек и заголовков
+контрольные суммы могут отличаться.
 
-## Важно
+### 7.7. Выбор варианта рантайма
 
-Этот репозиторий фиксирует рабочее состояние безподвесной системы на 13.09.2026. Будущий двухосевой гироподвес будет отдельным профилем/веткой, чтобы не ломать подтверждённую fixed-mount конфигурацию.
+Рабочий вариант по умолчанию — va_shadow.
+
+```bash
+cd /home/vio/monkeysStab_radxa
+
+echo va_shadow | sudo -u vio tee config/runtime_variant.txt
+```
+
+Для переключения на Standard:
+
+```bash
+echo standard | sudo -u vio tee config/runtime_variant.txt
+```
+
+Проверка текущего варианта:
+
+```bash
+cat config/runtime_variant.txt
+```
+
+VA Shadow дополнительно экспортирует диагностические кадры:
+
+```text
+/dev/shm/monkeysstab_va_frame.bin
+```
+
+Исходники VA Shadow:
+
+```text
+deploy/radxa/va_shadow/optical_flow_mavlink.cpp
+deploy/radxa/va_shadow/va_async_export.hpp
+deploy/radxa/va_shadow/va_frame_export.hpp
+```
+
+Общие заголовки находятся в src/.
+
+### 7.8. Полная автоматическая установка
+
+После настройки аппаратных интерфейсов согласно предыдущим
+разделам выполнить:
+
+```bash
+cd /home/vio/monkeysStab_radxa
+
+sudo bash deploy/radxa/install.sh
+```
+
+Установщик самостоятельно выполняет сборку обоих рантаймов.
+Предварительная ручная компиляция необязательна.
+
+### 7.9. Отключение автоматического сна
+
+Для выделенной бортовой платы без необходимости спящего режима:
+
+```bash
+sudo systemctl mask \
+    sleep.target \
+    suspend.target \
+    hibernate.target \
+    hybrid-sleep.target \
+    suspend-then-hibernate.target
+```
+
+### 7.10. Запуск и автозагрузка
+
+После проверки аппаратной конфигурации на стенде:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now monkeysstab.service
+```
+
+Проверка:
+
+```bash
+systemctl is-enabled monkeysstab.service
+systemctl is-active monkeysstab.service
+
+pgrep -af monkeysstab_optical_flow
+pgrep -af mavlink_wifi_router
+pgrep -af jtzero_osd_sender_v2.py
+
+sudo journalctl -u monkeysstab.service -n 100 --no-pager
+```
+
+Web UI:
+
+```text
+http://IP_ADDRESS:8080
+```
+
+Проверка после перезагрузки:
+
+```bash
+systemctl status monkeysstab.service --no-pager
+
+curl -s http://127.0.0.1:8080/api/vtx/state \
+    | python3 -m json.tool
+```
+
+При использовании кешированного бинарника необходимо
+сохранять штатные проверки готовности оборудования.
+
+Сборка проверена на рабочей ROCK 5C. Полная установка
+на новом чистом образе требует отдельной проверки.
+
+## 8. Настройка USB-камеры
+
+Посмотреть доступные устройства:
+
+```bash
+v4l2-ctl --list-devices
+ls -l /dev/v4l/by-id/
+```
+
+Проверенная камера:
+
+```text
+/dev/v4l/by-id/usb-Generic_HD_Camera_200901010001-video-index0
+```
+
+Если идентификатор другой, скорректировать MONKEYS_CAMERA
+в systemd unit или его локальном override.
+
+Перед запуском проверить:
+
+- config/runtime.json;
+- config/mount_geometry.json;
+- config/ov9281_current_mount.yaml;
+- config/fc_profile.json, если он используется;
+- соответствие калибровки реально установленной камере;
+- соответствие геометрии фактическому монтажу.
+
+Не использовать старую калибровку как универсальную
+для другой камеры или изменённой геометрии.
+
+## 9. Запуск полётного runtime
+
+Основной способ запуска — monkeysstab.service.
+
+Проверить конфигурацию:
+
+```bash
+systemctl cat monkeysstab.service
+```
+
+Ожидаемые параметры:
+
+```ini
+User=vio
+Group=vio
+WorkingDirectory=/home/vio/monkeysStab_radxa
+Environment=MONKEYS_FC_UART=/dev/ttyS8
+Environment=MONKEYS_FC_BAUD=460800
+Environment=MONKEYS_LUNA=/dev/ttyS6
+Environment=MONKEYS_LOCAL_GUI=0
+Environment=MONKEYS_WEB_PORT=8080
+```
+
+MONKEYS_LUNA — историческое название переменной порта
+дальномера, на данной платформе это Corvon CV50.
+
+Первый запуск выполнять на стенде, без пропеллеров.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now monkeysstab.service
+```
+
+Проверка:
+
+```bash
+systemctl is-enabled monkeysstab.service
+systemctl is-active monkeysstab.service
+sudo journalctl -u monkeysstab.service -n 100 --no-pager
+```
+
+Web interface:
+
+```text
+http://IP-АДРЕС-RADXA:8080
+```
+
+Штатная архитектура запускает web_service.py, MAVLink
+router и C++ runtime. Физический UART8 принадлежит
+только MAVLink router.
+
+Сохранённый systemd unit соответствует испытанной
+стендовой конфигурации. Наличие bench-переменных
+не означает допуск системы к полёту: перед полётными
+испытаниями должны быть проверены геометрия, параметры
+FC, источники высоты и соответствие фактическому монтажу.
+
+## 10. Использование заранее скомпилированного runtime
+
+Готовый бинарник располагается в:
+
+```text
+build/runtime_cache/monkeysstab_optical_flow
+```
+
+В стандартном режиме run.sh может пересобирать runtime
+перед запуском.
+
+Для явного использования уже собранного бинарника
+предусмотрена переменная USE_CACHED_BINARY=1.
+
+При необходимости создать override:
+
+```bash
+sudo systemctl edit monkeysstab.service
+```
+
+Добавить:
+
+```ini
+[Service]
+Environment=USE_CACHED_BINARY=1
+```
+
+Затем, на остановленном стенде:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart monkeysstab.service
+```
+
+USE_CACHED_BINARY позволяет использовать кеш,
+не отключая штатные проверки в run.sh.
+
+MONKEYS_FAST_RESTART=1 отдельно не включать без
+необходимости: этот режим также пропускает preflight
+аудиты.
+
+После любых изменений C++ исходников обязательно
+пересобрать кешированный бинарник.
+
+## 11. Сборка SmartAudio отдельно
+
+```bash
+cd /home/vio/monkeysStab_radxa
+
+sudo -u vio mkdir -p build/radxa
+
+sudo -u vio -H g++ \
+    -O2 -std=c++17 -Wall -Wextra \
+    deploy/radxa/smartaudio_rock5c_power_v21.cpp \
+    -o build/radxa/smartaudio_rock5c
+```
+
+Системный бинарник устанавливается в:
+
+```text
+/usr/local/sbin/monkeysstab-smartaudio-gpiomem
+```
+
+Проверка через штатный драйвер:
+
+```bash
+sudo -u vio python3 tools/smartaudio_driver.py
+```
+
+Ожидается:
+
+- ok: true;
+- protocol: SMARTAUDIO_V21;
+- crc_ok: true;
+- подтверждённая частота;
+- подтверждённая мощность.
+
+В испытании получено 99 успешных ответов из 100.
+
+## 12. Управление VTX
+
+RC10: одно нажатие — переход к следующему каналу.
+
+RC11: управление установленной мощностью.
+
+Подтверждённые уровни:
+
+| dBm | Номинальные мВт |
+|---:|---:|
+| 14 | 25 |
+| 27 | 500 |
+| 30 | 1000 |
+| 34 | 2500 |
+
+Настройки изменяются только при подтверждённом DISARMED
+и проверяются независимым аппаратным readback.
+
+Использовать разрешённые частоты и мощности,
+соответствующие требованиям места эксплуатации.
+
+## 13. OSD
+
+Для работы JTVTX необходима совместимая модифицированная
+прошивка ArduPilot, поддерживающая этот элемент.
+
+В Mission Planner:
+
+```text
+OSD1_JTVTX_EN = 1
+```
+
+Передача:
+
+```text
+MAVLink DATA96
+Type 78
+Payload: JV + version + band + channel + power_mW
+```
+
+Файл подтверждённого состояния:
+
+```text
+/home/vio/jtzero_vtx_state.json
+```
+
+Sender:
+
+```text
+/home/vio/jtzero_osd_sender_v2.py
+```
+
+Supervisor web_service.py автоматически запускает sender.
+
+Проверка:
+
+```bash
+pgrep -af jtzero_osd_sender_v2.py
+sudo tail -n 30 \
+    /home/vio/monkeysStab_runs/jtzero_osd_sender_web.log
+```
+
+После включения необходимо получить свежее состояние VTX:
+
+```bash
+curl -s http://127.0.0.1:8080/api/vtx/state \
+    | python3 -m json.tool
+```
+
+Это обновляет JSON для OSD. До первого чтения после
+загрузки sender может использовать сохранённые данные
+предыдущего сеанса.
+
+## 14. Проверка после перезагрузки
+
+```bash
+sudo reboot
+```
+
+После подключения по SSH:
+
+```bash
+systemctl is-active monkeysstab.service
+systemctl is-enabled monkeysstab.service
+
+ls -l /dev/ttyS6 /dev/ttyS7 /dev/ttyS8
+
+pgrep -af jtzero_osd_sender_v2.py
+
+sudo ss -lntp | grep -E '5760|8080'
+
+curl -s http://127.0.0.1:8080/api/vtx/state \
+    | python3 -m json.tool
+```
+
+Проверить статус FC:
+
+```bash
+cd /home/vio/monkeysStab_radxa
+sudo -u vio bash scripts/fc_control.sh status
+```
+
+Проверить логи:
+
+```bash
+sudo journalctl -u monkeysstab.service -n 80 --no-pager
+```
+
+## 15. Типовые ошибки
+
+### Permission denied /tmp/monkeysstab_tramp_transaction.lock
+
+```bash
+sudo chown vio:vio /tmp/monkeysstab_tramp_transaction.lock
+sudo chmod 0660 /tmp/monkeysstab_tramp_transaction.lock
+```
+
+Не создавать новый lock от root при штатной работе.
+
+### SmartAudio privileged helper not installed
+
+```bash
+ls -l /usr/local/libexec/monkeysstab/
+sudo -l -U vio
+```
+
+### Нет OSD
+
+Проверить наличие sender, pymavlink venv, JSON состояния
+и поддержку OSD1_JTVTX_EN прошивкой FC.
+
+### Нет готового C++ бинарника
+
+Повторить сборку из раздела 7.
+
+### Камера не обнаружена
+
+```bash
+v4l2-ctl --list-devices
+ls -l /dev/v4l/by-id/
+```
+
+## 16. Известные ограничения
+
+- В Web API пока сохраняются исторические поля
+  GPIO12_ONEWIRE и power_control_available=false.
+  Управление SmartAudio через RC11 испытано.
+- Используется GPIO bitbang на физическом Pin 22.
+- IRC Tramp для RK3588 требует портирования.
+- Восстановлен sender JTVTX, а не все функции
+  оригинального OSD sender Raspberry Pi.
+- Полное развёртывание на втором чистом образе
+  ещё предстоит проверить.
+- Стендовые испытания не являются подтверждением
+  готовности к полёту.
+
+## 17. Обновление исходников
+
+На остановленном стенде:
+
+```bash
+cd /home/vio/monkeysStab_radxa
+sudo systemctl stop monkeysstab.service
+sudo -u vio -H git pull --ff-only
+sudo bash deploy/radxa/install.sh
+sudo systemctl start monkeysstab.service
+```
+
+После обновления повторить проверку прочих компонентов
+и аппаратного readback.
+

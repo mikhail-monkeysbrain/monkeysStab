@@ -1,0 +1,3 @@
+vio ALL=(root) NOPASSWD: /usr/local/sbin/monkeysstab-smartaudio-gpiomem ""
+vio ALL=(root) NOPASSWD: /usr/local/libexec/monkeysstab/smartaudio_privileged_set.py [0-9][0-9][0-9][0-9]
+vio ALL=(root) NOPASSWD: /usr/local/libexec/monkeysstab/smartaudio_privileged_power.py [0-3]

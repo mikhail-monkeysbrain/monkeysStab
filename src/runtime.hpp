@@ -20,10 +20,12 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <iostream>
 #include <thread>
 #include <vector>
 
@@ -241,9 +243,16 @@ struct LunaReader {
   int fd=-1;
   std::thread th;
   LunaState state;
+  bool corvon=false;
   ~LunaReader(){ stop(); }
 
   void start(const std::string& dev){
+    const char* env=std::getenv("MONKEYS_RANGE_PROTOCOL");
+    const std::string protocol=env ? env : "tf_luna";
+    if(protocol=="corvon") corvon=true;
+    else if(protocol=="tf_luna") corvon=false;
+    else throw std::runtime_error("MONKEYS_RANGE_PROTOCOL must be corvon or tf_luna");
+
     fd=::open(dev.c_str(),O_RDWR|O_NOCTTY|O_NONBLOCK);
     if(fd<0) fail("open TF-Luna");
     termios t{};
@@ -264,30 +273,59 @@ struct LunaReader {
         const ssize_t n=read(fd,tmp,sizeof(tmp));
         if(n<=0) continue;
         q.insert(q.end(),tmp,tmp+n);
-        while(q.size()>=9){
-          size_t s=0;
-          while(s+1<q.size() && !(q[s]==0x59 && q[s+1]==0x59)) ++s;
-          if(s){
-            q.erase(q.begin(),q.begin()+s);
-            if(q.size()<9) break;
+        while(true){
+          const size_t frame_len=corvon ? 11 : 9;
+          size_t pos=0;
+
+          if(corvon){
+            while(pos+3<q.size() &&
+                  !(q[pos]==0xDF && q[pos+1]==0x32 &&
+                    q[pos+2]==0x00 && q[pos+3]==0x40)) ++pos;
+          }else{
+            while(pos+1<q.size() &&
+                  !(q[pos]==0x59 && q[pos+1]==0x59)) ++pos;
           }
+
+          if(pos){
+            q.erase(q.begin(),q.begin()+pos);
+          }
+          if(q.size()<frame_len) break;
+
           unsigned sum=0;
-          for(int i=0;i<8;i++) sum+=q[i];
-          const bool ok=((sum&0xff)==q[8]);
-          const uint16_t d=q[2]|(uint16_t(q[3])<<8);
-          const uint16_t st=q[4]|(uint16_t(q[5])<<8);
-          if(ok && d>0){
+          const size_t checksum_index=corvon ? 10 : 8;
+          for(size_t i=0;i<checksum_index;i++) sum+=q[i];
+
+          const bool ok=(sum&0xff)==q[checksum_index] &&
+                        (!corvon || q[5]==4);
+          if(!ok){
+            q.erase(q.begin());
+            continue;
+          }
+
+          const size_t di=corvon ? 6 : 2;
+          const size_t si=corvon ? 8 : 4;
+          const uint16_t d=q[di]|(uint16_t(q[di+1])<<8);
+          const uint16_t st=q[si]|(uint16_t(q[si+1])<<8);
+          const double distance_m=corvon ? d/1000.0 : d/100.0;
+          const double min_range=corvon ? 0.05 : 0.03;
+          const double max_range=corvon ? 50.0 : 8.0;
+
+          if(d>0 && std::isfinite(distance_m) &&
+             distance_m>=min_range && distance_m<=max_range){
             const int64_t recv_ns=monoNs();
             std::lock_guard<std::mutex> l(state.mu);
-            state.distance_m=d/100.0;
+            state.distance_m=distance_m;
             state.strength=st;
             state.recv_ns=recv_ns;
             state.valid=true;
-            state.history.push_back(LunaSample{state.distance_m,state.strength,recv_ns});
-            while(state.history.size()>2 && recv_ns-state.history.front().recv_ns>3000000000LL)
+            state.history.push_back(
+              LunaSample{distance_m,state.strength,recv_ns});
+            while(state.history.size()>2 &&
+                  recv_ns-state.history.front().recv_ns>3000000000LL)
               state.history.pop_front();
           }
-          q.erase(q.begin(),q.begin()+9);
+
+          q.erase(q.begin(),q.begin()+frame_len);
         }
       }
     });

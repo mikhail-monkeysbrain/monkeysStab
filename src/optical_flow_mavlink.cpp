@@ -20,12 +20,15 @@
 #include "metric_odometry_shadow.hpp"
 #include "metric_shadow_sync.hpp"
 #include "metric_shadow_range_sync.hpp"
+#include "virtual_rangefinder.hpp"
 #include "worked5_estimator.hpp"
 #include "variant_b_angular_shadow.hpp"
 #include "imu_dead_reckoning.hpp"
 
 #include <deque>
 #include <condition_variable>
+#include <cstdio>
+#include <chrono>
 #include <thread>
 #include <filesystem>
 #include <sstream>
@@ -340,6 +343,14 @@ struct FlowFcImu {
   bool valid=false;
 };
 
+struct FlowFcBaro {
+  double pressure_hpa=0.0;
+  double altitude_m=0.0;
+  double temperature_c=0.0;
+  int64_t recv_ns=0;
+  bool valid=false;
+};
+
 struct FlowFcRawGyro {
   double x=0,y=0,z=0;           // HIGHRES_IMU gyro, body FRD rad/s
   double drift_x=0,drift_y=0,drift_z=0; // AHRS omegaI sampled at receive time
@@ -383,6 +394,7 @@ struct FlowFc {
   FlowEkfStatus ekf{};
   FlowFcGyro gyro{};
   FlowFcImu imu{};
+  FlowFcBaro baro{};
   imu_dr::State imu_dr_state{};
 
   // Camera velocity-constraint shadow.
@@ -769,6 +781,7 @@ struct FlowFc {
   }
 
   static void sendRemoteStatus(int fd,uint8_t sys,uint8_t comp,uint32_t seq,uint8_t status){
+    std::lock_guard<std::recursive_mutex> tx_lock(g_mavlink_tx_mutex);
     mavlink_message_t m{};
     mavlink_msg_remote_log_block_status_pack(self_sys,self_comp,&m,sys,comp,seq,status);
     uint8_t b[MAVLINK_MAX_PACKET_LEN];
@@ -777,6 +790,7 @@ struct FlowFc {
   }
 
   static void requestRate(int fd,uint8_t sys,uint8_t comp,uint32_t msgid,int hz){
+    std::lock_guard<std::recursive_mutex> tx_lock(g_mavlink_tx_mutex);
     mavlink_message_t m{};
     mavlink_msg_command_long_pack(self_sys,self_comp,&m,sys,comp,
       MAV_CMD_SET_MESSAGE_INTERVAL,0,msgid,1000000.0f/hz,0,0,0,0,0);
@@ -1066,6 +1080,18 @@ struct FlowFc {
               imu.ax=q.xacc; imu.ay=q.yacc; imu.az=q.zacc;
               imu.gx=q.xgyro; imu.gy=q.ygyro; imu.gz=q.zgyro;
               imu.time_usec=q.time_usec; imu.recv_ns=monoNs(); imu.valid=true; ++imu_count;
+
+              // MB160 BARO source: HIGHRES_IMU fields_updated bit 11.
+              if((q.fields_updated & (1u << 11)) != 0u){
+                baro.pressure_hpa=q.abs_pressure;
+                baro.altitude_m=q.pressure_alt;
+                baro.temperature_c=q.temperature;
+                baro.recv_ns=imu.recv_ns;
+                baro.valid=
+                  std::isfinite(baro.altitude_m) &&
+                  std::isfinite(baro.pressure_hpa) &&
+                  baro.pressure_hpa>0.0;
+              }
 
               // HIGHRES_GYRO_SHADOW_V1: independent raw gyro capture.
               // This does not use ATTITUDE.rollspeed/pitchspeed/yawspeed and
@@ -1378,6 +1404,14 @@ struct FlowFc {
     return true;
   }
 
+  bool latestBaro(FlowFcBaro* out,double* age_ms=nullptr){
+    std::lock_guard<std::mutex> l(mu);
+    if(!baro.valid)return false;
+    *out=baro;
+    if(age_ms)*age_ms=(monoNs()-baro.recv_ns)*1e-6;
+    return true;
+  }
+
   bool latestRc(FlowFcRc* out,double* age_ms=nullptr){
     std::lock_guard<std::mutex> l(mu);
     if(!rc.valid)return false;
@@ -1438,6 +1472,106 @@ bool sendHealthRadioStatus(int fd){
     0,     // remnoise
     0,     // rxerrors
     0);    // fixed
+  return GroundMotionMavlinkPublisher::writeMessage(fd,msg);
+}
+
+// JTZERO_COMP_READY_V1
+bool sendCompReady(int fd){
+  std::lock_guard<std::recursive_mutex> tx_lock(g_mavlink_tx_mutex);
+  if(fd<0)return false;
+  mavlink_message_t msg{};
+  const char name[10] = "JT_COMP";
+  mavlink_msg_named_value_float_pack(
+    42,191,&msg,
+    static_cast<uint32_t>(monoNs()/1000000ULL),
+    name,1.0f);
+  return GroundMotionMavlinkPublisher::writeMessage(fd,msg);
+}
+
+// JTZERO_FLOW_OSD_V1
+bool sendFlowOsd(int fd, float quality){
+  std::lock_guard<std::recursive_mutex> tx_lock(g_mavlink_tx_mutex);
+  if(fd<0)return false;
+  if(!std::isfinite(quality))quality=0.0f;
+  if(quality<0.0f)quality=0.0f;
+  if(quality>100.0f)quality=100.0f;
+
+  mavlink_message_t msg{};
+  const char name[10] = "JT_FLOW";
+
+  mavlink_msg_named_value_float_pack(
+    42,191,&msg,
+    static_cast<uint32_t>(monoNs()/1000000ULL),
+    name,quality);
+
+  return GroundMotionMavlinkPublisher::writeMessage(fd,msg);
+}
+
+struct VrfSnapshot {
+  double height_m=std::numeric_limits<double>::quiet_NaN();
+  bool baro=false;
+  bool valid=false;
+  bool sent=false;
+  int64_t update_ns=0;
+  uint64_t sent_total=0;
+};
+
+struct VrfWorkerGuard {
+  std::atomic<bool> stop_requested{false};
+  std::thread thread;
+
+  VrfWorkerGuard()=default;
+  VrfWorkerGuard(const VrfWorkerGuard&)=delete;
+  VrfWorkerGuard& operator=(const VrfWorkerGuard&)=delete;
+
+  void stop(){
+    stop_requested.store(true,std::memory_order_release);
+    if(thread.joinable()) thread.join();
+  }
+
+  ~VrfWorkerGuard(){ stop(); }
+};
+
+bool sendRangefinderOsd(int fd,uint32_t session,uint32_t sequence,
+                        int mode,double height_m,bool valid){
+  std::lock_guard<std::recursive_mutex> tx_lock(g_mavlink_tx_mutex);
+  if(fd<0 || session==0) return false;
+
+  const char* label =
+    mode==1 ? "RF" :
+    mode==2 ? "AUTO" :
+    mode==3 ? "BARO" : "INVALID";
+
+  char text[17]{};
+  if(mode==0){
+    std::snprintf(text,sizeof(text),"%s",label);
+  } else if(valid && std::isfinite(height_m) &&
+            height_m>=0.0 && height_m<=99999.9){
+    std::snprintf(text,sizeof(text),"%s %.1fm",label,height_m);
+  } else {
+    std::snprintf(text,sizeof(text),"%s --.-m",label);
+  }
+
+  uint8_t data[96]{};
+  data[0]='J';
+  data[1]='T';
+  data[2]=1;
+  data[3]=3;
+
+  for(int i=0;i<4;i++){
+    data[4+i]=static_cast<uint8_t>(session>>(8*i));
+    data[8+i]=static_cast<uint8_t>(sequence>>(8*i));
+  }
+
+  uint8_t len=0;
+  while(len<16 && text[len]!='\0'){
+    data[13+len]=static_cast<uint8_t>(text[len]);
+    ++len;
+  }
+  data[12]=len;
+
+  mavlink_message_t msg{};
+  mavlink_msg_data96_pack(42,191,&msg,77,29,data);
   return GroundMotionMavlinkPublisher::writeMessage(fd,msg);
 }
 
@@ -1695,16 +1829,248 @@ int main(int argc,char** argv){
     uint64_t bridge_hold_total=0, bridge_recovered_total=0, bridge_reset_total=0;
     uint64_t terrain_step_reject_total=0;
     bool bridge_pending=false;
-    int64_t last_range_send_ns=0;
-    // Last confirmed TF-Luna distance for MAVLink hold-on-loss.
-    double last_valid_luna_m=0.0;
-    bool have_last_valid_luna=false;
+    // VRF worker owns range source selection and DISTANCE_SENSOR TX.
+    uint64_t last_seen_vrf_sent_total=0;
     double terrain_prev_range_m=0.0;
     bool terrain_prev_range_valid=false;
     int64_t terrain_guard_until_ns=0;
     constexpr double kTerrainStepAbsM=0.18;
     constexpr double kTerrainStepRatio=1.50;
     constexpr int64_t kTerrainGuardNs=400000000LL; // 0.4 s
+
+    // VIRTUAL_RANGEFINDER_AUTO_V1
+    virtual_rangefinder::State vrf;
+    bool vrf_arm_known=false;
+    bool vrf_prev_armed=false;
+    bool vrf_arm_pending=false;
+    int vrf_source=0;
+    uint64_t vrf_switch_count=0;
+    int64_t vrf_anchor_ns=0;
+    int64_t vrf_log_ns=0;
+    int64_t vrf_osd_ns=0;
+    uint32_t vrf_osd_sequence=0;
+
+    const uint64_t vrf_session_seed=static_cast<uint64_t>(monoNs());
+    const uint32_t vrf_session_hash=static_cast<uint32_t>(
+      vrf_session_seed ^ (vrf_session_seed>>32));
+    const uint32_t vrf_osd_session=vrf_session_hash ? vrf_session_hash : 1U;
+
+    std::ofstream vrf_csv(
+      std::filesystem::path(csvpath).parent_path() /
+        "virtual_rangefinder_shadow.csv",
+      std::ios::out | std::ios::trunc);
+    std::unique_ptr<AsyncCsvWriter> vrf_writer;
+
+    if(vrf_csv){
+      vrf_csv
+        <<"mono_ns,rc6_pwm,rc6_valid,height_mode,height_source,"
+        <<"pressure_hpa,baro_raw_m,baro_age_ms,baro_valid,"
+        <<"lidar_m,lidar_last_valid_m,lidar_age_ms,"
+        <<"lidar_strength,lidar_valid,baro_offset_m,"
+        <<"baro_virtual_m,offset_valid,height_selected_m,"
+        <<"height_switch_count,anchor_age_ms,log_dropped\n";
+      vrf_csv.flush();
+      vrf_writer=std::make_unique<AsyncCsvWriter>(vrf_csv);
+    } else {
+      std::cerr<<"VRF CSV: cannot open diagnostic file\n";
+    }
+
+    std::mutex vrf_snapshot_mu;
+    VrfSnapshot vrf_snapshot;
+    VrfWorkerGuard vrf_worker;
+
+    vrf_worker.thread=std::thread([&]{
+      try {
+        uint64_t published_total=0;
+        double last_valid_luna_m=0.0;
+        bool have_last_valid_luna=false;
+        auto next_tick=std::chrono::steady_clock::now();
+
+        std::cerr<<"VRF_AUTO_WORKER: START period_ms=50\n";
+
+        while(g_running &&
+              !vrf_worker.stop_requested.load(std::memory_order_acquire)){
+          const int64_t vn=monoNs();
+
+          double lm=0.0;
+          int strength=0;
+          int64_t lns=0;
+          const bool hl=luna.latest(&lm,&strength,&lns);
+          const double lage=hl ? (vn-lns)*1e-6 : 1e9;
+
+          const bool luna_live =
+            bench_height_override<=0.0 &&
+            hl && lage>=0.0 && lage<200.0 &&
+            std::isfinite(lm) &&
+            lm>=(luna.corvon?0.05:0.03) &&
+            lm<=(luna.corvon?50.0:8.0);
+
+          if(luna_live){
+            last_valid_luna_m=lm;
+            have_last_valid_luna=true;
+          }
+
+          FlowFcBaro vb{};
+          FlowFcRc vr{};
+          double ba=1e9, ra=1e9;
+
+          const bool bv=fc.latestBaro(&vb,&ba) &&
+                        ba>=0.0 && ba<500.0;
+          const bool rc_ok=fc.latestRc(&vr,&ra) &&
+                           ra>=0.0 && ra<500.0 &&
+                           vr.pwm[5]>=900 && vr.pwm[5]<=2100;
+          const int pwm=vr.pwm[5];
+
+          // MB160 behavior: AUTO is independent of RC6.
+          constexpr int mode=2;
+          const int64_t now=monoNs();
+          vrf.updateBaro(vb.altitude_m,bv);
+
+          bool armed=false;
+          double arm_age_ms=1e9;
+          const bool arm_valid=fc.latestArm(&armed,&arm_age_ms) &&
+                               arm_age_ms>=0.0 && arm_age_ms<2000.0;
+
+          if(arm_valid){
+            if(!vrf_arm_known){
+              vrf_arm_known=true;
+              vrf_prev_armed=armed;
+              if(!armed) vrf_arm_pending=true;
+            } else if(armed!=vrf_prev_armed){
+              vrf_prev_armed=armed;
+              if(armed){
+                vrf.invalidateAnchor();
+                vrf_arm_pending=true;
+              } else {
+                vrf_arm_pending=false;
+              }
+            }
+
+            if(vrf_arm_pending && bv && vrf.synchronize(0.15,true)){
+              vrf_anchor_ns=vb.recv_ns;
+              vrf_arm_pending=false;
+              std::cerr<<"BARO_ARM_ZERO: height=0.15 m"
+                       <<" raw="<<vb.altitude_m
+                       <<" offset="<<vrf.baro_offset_m<<"\n";
+            }
+          }
+
+          // Every fresh CV50 sample re-anchors the barometer.
+          if(luna_live && bv && vrf.synchronize(lm,true))
+            vrf_anchor_ns=vb.recv_ns;
+
+          const int desired=luna_live ? 1 : 2;
+          if(desired!=vrf_source){
+            std::cerr<<"HEIGHT_SOURCE: "
+                     <<(desired==1?"CV50":"BARO")<<"\n";
+            ++vrf_switch_count;
+            vrf_source=desired;
+          }
+
+          const bool selected_valid =
+            (vrf_source==1 && luna_live) ||
+            (vrf_source==2 && vrf.virtual_valid);
+
+          const double selected_m =
+            !selected_valid ? virtual_rangefinder::invalidHeight() :
+            (vrf_source==1 ? lm : vrf.baro_virtual_m);
+
+          const bool selected_baro=selected_valid && vrf_source==2;
+
+          if(now-vrf_osd_ns>=200000000LL){
+            vrf_osd_ns=now;
+            sendRangefinderOsd(
+              fc.fd,vrf_osd_session,++vrf_osd_sequence,
+              mode,selected_m,selected_valid);
+          }
+
+          double height_to_send=selected_m;
+          bool height_valid=selected_valid;
+          bool baro_to_send=selected_baro;
+
+          if(bench_height_override>0.0){
+            height_to_send=bench_height_override;
+            height_valid=std::isfinite(height_to_send) &&
+                         height_to_send>=0.03 && height_to_send<=655.35;
+            baro_to_send=false;
+          }
+
+          const bool send_valid=height_valid &&
+            std::isfinite(height_to_send) &&
+            height_to_send>=0.03 && height_to_send<=655.35;
+
+          bool sent=false;
+          if(send_valid){
+            sent=range_pub.sendDistanceSensor(
+              fc.fd,static_cast<uint32_t>(now/1000000LL),height_to_send);
+            if(sent) ++published_total;
+          }
+
+          {
+            std::lock_guard<std::mutex> lock(vrf_snapshot_mu);
+            vrf_snapshot.height_m=height_to_send;
+            vrf_snapshot.baro=baro_to_send;
+            vrf_snapshot.valid=send_valid;
+            vrf_snapshot.sent=sent;
+            vrf_snapshot.update_ns=now;
+            vrf_snapshot.sent_total=published_total;
+          }
+
+          if(vrf_writer &&
+             now-vrf_log_ns>=50000000LL &&
+             vrf_writer->bytes()<64ULL*1024ULL*1024ULL){
+            vrf_log_ns=now;
+            const char* source_name =
+              !selected_valid ? "INVALID" :
+              vrf_source==1 ? "CV50" : "BARO";
+
+            std::ostringstream row;
+            row<<std::setprecision(10)
+               <<now<<','<<pwm<<','<<rc_ok<<','
+               <<"AUTO,"<<source_name<<','
+               <<vb.pressure_hpa<<','
+               <<vrf.baro_raw_m<<','<<ba<<','<<bv<<','
+               <<lm<<','
+               <<(have_last_valid_luna ? last_valid_luna_m :
+                    virtual_rangefinder::invalidHeight())<<','
+               <<lage<<','<<strength<<','<<luna_live<<','
+               <<vrf.baro_offset_m<<','
+               <<vrf.baro_virtual_m<<','
+               <<vrf.offset_valid<<','
+               <<height_to_send<<','<<vrf_switch_count<<','
+               <<(vrf_anchor_ns>0 ? (now-vrf_anchor_ns)*1e-6 : -1.0)<<','
+               <<vrf_writer->dropped()<<'\n';
+            vrf_writer->tryEnqueue(row.str());
+            vrf_writer->requestFlush();
+          }
+
+          next_tick+=std::chrono::milliseconds(50);
+          const auto tick_now=std::chrono::steady_clock::now();
+          if(next_tick<tick_now)
+            next_tick=tick_now+std::chrono::milliseconds(50);
+          std::this_thread::sleep_until(next_tick);
+        }
+
+        std::cerr<<"VRF_AUTO_WORKER: STOP sent="<<published_total<<"\n";
+      } catch(const std::exception& e){
+        {
+          std::lock_guard<std::mutex> lock(vrf_snapshot_mu);
+          vrf_snapshot.valid=false;
+          vrf_snapshot.sent=false;
+          vrf_snapshot.update_ns=monoNs();
+        }
+        std::cerr<<"VRF_AUTO_WORKER ERROR: "<<e.what()<<"\n";
+      } catch(...){
+        {
+          std::lock_guard<std::mutex> lock(vrf_snapshot_mu);
+          vrf_snapshot.valid=false;
+          vrf_snapshot.sent=false;
+          vrf_snapshot.update_ns=monoNs();
+        }
+        std::cerr<<"VRF_AUTO_WORKER ERROR: unknown exception\n";
+      }
+    });
+
     constexpr double kMaxFlowPipelineAgeMs=80.0;
     // TEMPORAL_OF_AGGREGATE_V1
     // Preserve angular displacement across short causal35 intervals and publish
@@ -2342,68 +2708,67 @@ int main(int argc,char** argv){
         }
 
         const double lage=hl?(now-lns)*1e-6:1e9;
-        bool range_sent=false;
-        const double range_to_fc=(bench_height_override>0.0)?bench_height_override:lm;
 
-        // A downward rangefinder can jump from table to floor (or back) while the
-        // vehicle itself has not moved vertically. During that short transition
-        // the camera often sees BOTH depth planes, so there is no single metric
-        // scale for optical flow. Do not feed those mixed-plane frames to EKF.
-        // Resume automatically after 0.4 s with the newest frame anchor.
-        if(bench_height_override<=0.0 && hl && lage<100.0 && lm>=0.03){
+        // A downward rangefinder can jump from table to floor (or back).
+        // Keep this guard on the physical CV50 measurement, not virtual BARO.
+        if(bench_height_override<=0.0 && hl && lage<100.0 &&
+           std::isfinite(lm) && lm>=(luna.corvon?0.05:0.03) &&
+           lm<=(luna.corvon?50.0:8.0)){
           if(terrain_prev_range_valid){
             const double d=std::abs(lm-terrain_prev_range_m);
             const double ratio=std::max(lm,terrain_prev_range_m)/
                                std::max(0.03,std::min(lm,terrain_prev_range_m));
-            if(d>=kTerrainStepAbsM && ratio>=kTerrainStepRatio){
+            if(d>=kTerrainStepAbsM && ratio>=kTerrainStepRatio)
               terrain_guard_until_ns=now+kTerrainGuardNs;
-            }
           }
           terrain_prev_range_m=lm;
           terrain_prev_range_valid=true;
         }
-        const bool terrain_step_guard = now < terrain_guard_until_ns;
+        const bool terrain_step_guard=now<terrain_guard_until_ns;
 
-        // TF-Luna LIVE / HELD / INIT.
-        // Retain only valid, fresh physical measurements.
-        // Synthetic bench mode remains explicitly separate.
-        const bool luna_live =
-          bench_height_override<=0.0 &&
-          hl && lage>=0.0 && lage<200.0 &&
-          std::isfinite(lm) && lm>=0.03 && lm<=8.0;
-
-        if(luna_live){
-          last_valid_luna_m=lm;
-          have_last_valid_luna=true;
+        // VRF snapshot: only the worker owns source selection and FC range TX.
+        VrfSnapshot vs;
+        {
+          std::lock_guard<std::mutex> lock(vrf_snapshot_mu);
+          vs=vrf_snapshot;
         }
 
-        const bool range_available =
-          bench_height_override>0.0 || have_last_valid_luna;
+        const int64_t vs_age_ns=monoNs()-vs.update_ns;
+        const bool vs_fresh=
+          vs.update_ns>0 && vs_age_ns>=0 &&
+          vs_age_ns<200000000LL && vs.valid;
 
-        const double published_range_m =
-          bench_height_override>0.0
-            ? bench_height_override
-            : last_valid_luna_m;
-
-        if(range_available &&
-           (last_range_send_ns==0 ||
-            now-last_range_send_ns>=50000000LL)){
-          range_sent=range_pub.sendDistanceSensor(
-            fc.fd,(uint32_t)(now/1000000LL),published_range_m);
-          last_range_send_ns=now;
-          if(range_sent)++range_sent_total;
+        bool range_sent=false;
+        if(vs.sent_total>last_seen_vrf_sent_total){
+          range_sent=true;
+          range_sent_total+=vs.sent_total-last_seen_vrf_sent_total;
+          last_seen_vrf_sent_total=vs.sent_total;
         }
+
+        const double range_to_fc =
+          bench_height_override>0.0 ? bench_height_override :
+          (vs_fresh ? vs.height_m : virtual_rangefinder::invalidHeight());
 
         double current_camera_height_m=0.0;
-        bool current_camera_height_valid=hl && lage<100.0 && lm>=0.03;
+        bool current_camera_height_valid=false;
+
+        if(bench_height_override>0.0){
+          current_camera_height_m=bench_height_override;
+          current_camera_height_valid=std::isfinite(current_camera_height_m) &&
+                                      current_camera_height_m>=0.03;
+        } else if(vs_fresh && vs.height_m>=0.03 &&
+                  (vs.baro || vs_age_ns<100000000LL)){
+          current_camera_height_m=vs.height_m;
+          current_camera_height_valid=true;
+        }
+
         if(current_camera_height_valid){
-          current_camera_height_m=lm;
-          // Convert rangefinder optical origin to camera optical origin using
-          // the already audited current-mount Z offsets.
-          if(std::isfinite(diag_camera_z_m) && std::isfinite(diag_range_z_m)){
-            current_camera_height_m=lm-(diag_camera_z_m-diag_range_z_m);
-          }
-          if(!(current_camera_height_m>=0.03 && std::isfinite(current_camera_height_m)))
+          // Convert rangefinder optical origin to camera optical origin.
+          if(std::isfinite(diag_camera_z_m) && std::isfinite(diag_range_z_m))
+            current_camera_height_m-=(diag_camera_z_m-diag_range_z_m);
+
+          if(!(current_camera_height_m>=0.03 &&
+               std::isfinite(current_camera_height_m)))
             current_camera_height_valid=false;
         }
 
@@ -3993,6 +4358,9 @@ int main(int argc,char** argv){
              (last_osd_rssi_send_ns==0 ||
               osd_now_ns-last_osd_rssi_send_ns>=kOsdRssiPeriodNs)){
             if(sendHealthRadioStatus(fc.fd)){
+              sendCompReady(fc.fd);
+              sendFlowOsd(fc.fd,
+                s.valid ? static_cast<float>(s.inlier_ratio * 100.0) : 0.0f);
               last_osd_rssi_send_ns=osd_now_ns;
             }
           }
@@ -4758,11 +5126,17 @@ int main(int argc,char** argv){
 
         if(flight_ready_gate && !flight_ready){
           const double speed_h=efresh?std::hypot((double)ep.vx,(double)ep.vy):1e9;
-          const double ready_range=(bench_height_override>0.0)?bench_height_override:lm;
+          const double ready_range =
+            bench_height_override>0.0 ? bench_height_override :
+            (vs_fresh ? vs.height_m : virtual_rangefinder::invalidHeight());
+          const bool vrf_range_ok =
+            vs_fresh && std::isfinite(ready_range) &&
+            ready_range>=kReadyMinRangeM && ready_range<=kReadyMaxRangeM;
           const bool luna_ok=(bench_true_camera_height>0.0 && bench_height_override>0.0)
             ? (ready_range>=kReadyMinRangeM && ready_range<=kReadyMaxRangeM)
-            : (hl && lage>=-2.0 && lage<100.0 &&
-               ready_range>=kReadyMinRangeM && ready_range<=kReadyMaxRangeM);
+            : (bench_height_override>0.0
+                ? (ready_range>=kReadyMinRangeM && ready_range<=kReadyMaxRangeM)
+                : vrf_range_ok);
           const int64_t ready_check_ns=monoNs();
           const bool flow_ok=
             last_ready_flow_send_ns>0 &&
@@ -5670,6 +6044,12 @@ int main(int argc,char** argv){
     }
 
     g_running=false;
+    vrf_worker.stop();
+    if(vrf_writer){
+      vrf_writer->stop();
+      std::cerr<<"VRF CSV ASYNC: dropped_rows="<<vrf_writer->dropped()
+               <<" bytes="<<vrf_writer->bytes()<<"\n";
+    }
     csv_writer.stop();
     std::cerr<<"CSV ASYNC: dropped_rows="<<csv_writer.dropped()<<" bytes="<<csv_writer.bytes()<<"\n";
     if(guide_thread.joinable()) guide_thread.join();

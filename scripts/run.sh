@@ -63,7 +63,33 @@ fi
 export MAVLINK_ROOT
 RUN_ROOT="${MONKEYS_RUN_ROOT:-$HOME/monkeysStab_runs}"
 CACHE_DIR="${MONKEYS_RUNTIME_CACHE_DIR:-$ROOT/build/runtime_cache}"
-CACHED_BIN="$CACHE_DIR/monkeysstab_optical_flow"
+# VA_RUNTIME_SELECTION_V1
+RUNTIME_VARIANT_FILE="$ROOT/config/runtime_variant.txt"
+RUNTIME_VARIANT="standard"
+
+if [[ -f "$RUNTIME_VARIANT_FILE" ]]; then
+  RUNTIME_VARIANT="$(cat "$RUNTIME_VARIANT_FILE")"
+fi
+
+case "$RUNTIME_VARIANT" in
+  standard)
+    CACHED_BIN="$CACHE_DIR/monkeysstab_optical_flow"
+    unset MONKEYS_VA_FRAME_PATH
+    ;;
+  va_shadow)
+    CACHED_BIN="$CACHE_DIR/monkeysstab_optical_flow_va_v01"
+    export MONKEYS_VA_FRAME_PATH=/dev/shm/monkeysstab_va_frame.bin
+    USE_CACHED_BINARY=1
+    ;;
+  *)
+    echo "ERROR: unknown runtime variant: $RUNTIME_VARIANT" >&2
+    exit 2
+    ;;
+esac
+
+echo "RUNTIME VARIANT: $RUNTIME_VARIANT"
+echo "RUNTIME CACHE: $CACHED_BIN"
+
 mkdir -p "$RUN_ROOT" "$CACHE_DIR"
 
 # Bound total storage used by automatically-created production runs before
@@ -169,7 +195,7 @@ fi
 
 read -r RX0 RY0 RX1 RY1 <<< "$FEATURE_ROI"
 
-if [[ "${MONKEYS_FAST_RESTART:-0}" == "1" ]]; then
+if [[ "${MONKEYS_FAST_RESTART:-0}" == "1" || "${USE_CACHED_BINARY:-0}" == "1" ]]; then
   if [[ ! -x "$CACHED_BIN" ]]; then
     echo "ОШИБКА: быстрый restart запрошен, но проверенный runtime ещё не собран: $CACHED_BIN" >&2
     exit 4

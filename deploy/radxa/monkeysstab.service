@@ -1,0 +1,29 @@
+[Unit]
+Description=JT-Zero MonkeysStab Web UI
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=vio
+Group=vio
+WorkingDirectory=/home/vio/monkeysStab_radxa
+Environment=HOME=/home/vio
+Environment=PYTHONUNBUFFERED=1
+Environment=MONKEYS_WEB_ONLY=0
+Environment=MONKEYS_WEB_PORT=8080
+Environment=MONKEYS_RADXA_PREBUILT=1
+Environment=MONKEYS_RADXA_BENCH_SKIP_GEOMETRY_AUDIT=1
+Environment=MONKEYS_RADXA_BENCH_OPTIONAL_VISO=1
+Environment=MONKEYS_LOCAL_GUI=0
+Environment=MONKEYS_CAMERA=/dev/v4l/by-id/usb-Generic_HD_Camera_200901010001-video-index0
+Environment=MONKEYS_LUNA=/dev/ttyS6
+Environment=MONKEYS_FC_UART=/dev/ttyS8
+Environment=MONKEYS_FC_BAUD=460800
+ExecStart=/usr/bin/python3 -u /home/vio/monkeysStab_radxa/tools/web_service.py --host 0.0.0.0 --port 8080
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
