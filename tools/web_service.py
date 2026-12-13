@@ -377,6 +377,10 @@ def live_payload(raw):
         "inliers":int(raw.get("inliers",0) or 0),
         "range_m":raw.get("range_m"),
         "range_age_ms":raw.get("range_age_ms"),
+        "vrf_height_m":raw.get("vrf_height_m"),
+        "vrf_age_ms":raw.get("vrf_age_ms"),
+        "vrf_valid":bool(raw.get("vrf_valid",False)),
+        "vrf_source":raw.get("vrf_source","INVALID"),
         "armed":bool(raw.get("armed",False)),
         "ekf_valid":bool(raw.get("ekf_valid",False)),
         "x_mm":ekf_rel_x*1000.0,
@@ -1673,7 +1677,7 @@ button{cursor:pointer}
    <div class="metric"><span>X · FC EKF</span><b id="mx">—</b></div>
    <div class="metric"><span>Y · FC EKF</span><b id="my">—</b></div>
    <div class="metric"><span>Z · FC EKF</span><b id="mz">—</b></div>
-   <div class="metric"><span>TF-Luna</span><b id="mr">—</b></div>
+   <div class="metric"><span>Высота VRF</span><b id="mr">—</b></div>
    <div class="metric"><span>RAW OF</span><b id="mq">—</b></div>
   </div>
   <div class="metrics">
@@ -1750,7 +1754,7 @@ button{cursor:pointer}
   <div class="bottomCharts">
    <div class="card chartCard"><h3>X / Y / Z (м)</h3><canvas id="xyzChart" class="chart"></canvas></div>
    <div class="card chartCard"><h3>Скорость (м/с)</h3><canvas id="speedChart" class="chart"></canvas></div>
-   <div class="card chartCard"><h3>TF-Luna (м)</h3><canvas id="rangeChart" class="chart"></canvas></div>
+   <div class="card chartCard"><h3>Высота VRF (м)</h3><canvas id="rangeChart" class="chart"></canvas></div>
    <div class="card logCard">
     <div class="logHead"><h3>Messages FC / Mission Planner</h3><span style="color:#7898ae;font-size:11px">MAVLink STATUSTEXT</span></div>
     <div id="log" class="log"></div>
@@ -1851,12 +1855,12 @@ button{cursor:pointer}
  <div class="viewPage">
   <h2>Телеметрия</h2>
   <div class="metrics">
-   <div class="metric"><span>X</span><b id="tmx">—</b></div><div class="metric"><span>Y</span><b id="tmy">—</b></div><div class="metric"><span>Z</span><b id="tmz">—</b></div><div class="metric"><span>TF-Luna</span><b id="tmr">—</b></div><div class="metric"><span>Quality</span><b id="tmq">—</b></div>
+   <div class="metric"><span>X</span><b id="tmx">—</b></div><div class="metric"><span>Y</span><b id="tmy">—</b></div><div class="metric"><span>Z</span><b id="tmz">—</b></div><div class="metric"><span>Высота VRF</span><b id="tmr">—</b></div><div class="metric"><span>Quality</span><b id="tmq">—</b></div>
   </div>
   <div class="pageGrid" style="margin-top:12px">
    <div class="card"><h3>X / Y / Z</h3><canvas id="tXyzChart" class="chart" style="height:300px"></canvas></div>
    <div class="card"><h3>Скорость</h3><canvas id="tSpeedChart" class="chart" style="height:300px"></canvas></div>
-   <div class="card"><h3>TF-Luna</h3><canvas id="tRangeChart" class="chart" style="height:300px"></canvas></div>
+   <div class="card"><h3>Высота VRF (м)</h3><canvas id="tRangeChart" class="chart" style="height:300px"></canvas></div>
    <div class="card"><h3>Ориентация</h3><div class="kv"><span>Roll</span><span id="troll">—</span><span>Pitch</span><span id="tpitch">—</span><span>Yaw</span><span id="tyaw">—</span><span>Inliers</span><span id="tinl">—</span><span>EKF</span><span id="tekf">—</span></div></div>
   </div>
  </div>
@@ -2233,7 +2237,7 @@ function updateHud(t){
    return;
  }
  $('runState').textContent=t.running?'Работает':'Остановлен';$('footerRuntime').textContent=t.running?'работает':'остановлен';$('footerRuntime').style.color=t.running?'#15d876':'#8aa5b8';
- $('mx').textContent=fmt(t.x_mm,0)+' мм';$('my').textContent=fmt(t.y_mm,0)+' мм';$('mz').textContent=fmt(t.z_mm,0)+' мм';$('mr').textContent=t.range_m==null?'—':fmt(t.range_m*1000,0)+' мм';$('mq').textContent=t.raw_of_valid?'VALID':'INVALID';
+ $('mx').textContent=fmt(t.x_mm,0)+' мм';$('my').textContent=fmt(t.y_mm,0)+' мм';$('mz').textContent=fmt(t.z_mm,0)+' мм';$('mr').textContent=t.vrf_valid&&t.vrf_height_m!=null?fmt(t.vrf_height_m*1000,0)+' мм ('+t.vrf_source+')':'—';$('mq').textContent=t.raw_of_valid?'VALID':'INVALID';
  if($('imuX'))$('imuX').textContent=fmt(t.imu_dr_n_mm,0)+' мм';
  if($('imuY'))$('imuY').textContent=fmt(t.imu_dr_e_mm,0)+' мм';
  if($('imuZ'))$('imuZ').textContent=fmt(t.imu_dr_d_mm,0)+' мм';
@@ -2271,7 +2275,7 @@ function updateHud(t){
  $('rollNeedle').style.left=(50+clamp(t.roll_deg||0,-45,45)/45*50)+'%';
  $('pitchNeedle').style.left=(50+clamp(t.pitch_deg||0,-45,45)/45*50)+'%';
  let y=((t.yaw_deg||0)+180)%360-180;$('yawNeedle').style.left=(50+y/180*50)+'%';
- if($('tmx')){$('tmx').textContent=fmt(t.x_mm,0)+' мм';$('tmy').textContent=fmt(t.y_mm,0)+' мм';$('tmz').textContent=fmt(t.z_mm,0)+' мм';$('tmr').textContent=t.range_m==null?'—':fmt(t.range_m*1000,0)+' мм';$('tmq').textContent=t.quality??'—';$('troll').textContent=fmt(t.roll_deg,1)+'°';$('tpitch').textContent=fmt(t.pitch_deg,1)+'°';$('tyaw').textContent=fmt(t.yaw_deg,1)+'°';$('tinl').textContent=(t.inliers??'—')+'/'+(t.tracked??'—');$('tekf').textContent=t.ekf_valid?'VALID':'NO DATA'}
+ if($('tmx')){$('tmx').textContent=fmt(t.x_mm,0)+' мм';$('tmy').textContent=fmt(t.y_mm,0)+' мм';$('tmz').textContent=fmt(t.z_mm,0)+' мм';$('tmr').textContent=t.vrf_valid&&t.vrf_height_m!=null?fmt(t.vrf_height_m*1000,0)+' мм ('+t.vrf_source+')':'—';$('tmq').textContent=t.quality??'—';$('troll').textContent=fmt(t.roll_deg,1)+'°';$('tpitch').textContent=fmt(t.pitch_deg,1)+'°';$('tyaw').textContent=fmt(t.yaw_deg,1)+'°';$('tinl').textContent=(t.inliers??'—')+'/'+(t.tracked??'—');$('tekf').textContent=t.ekf_valid?'VALID':'NO DATA'}
  drawCompass(t.yaw_deg||0);
  const now=performance.now();
  if(now-lastChartPaint>500){drawHistory(t.history||[]);lastChartPaint=now;}
@@ -2389,7 +2393,7 @@ function ingestWsTelemetry(t){
    y:Number(t.y_mm||0)/1000,
    z:Number(t.z_mm||0)/1000,
    speed:Math.hypot(vx,vy,vz),
-   range:t.range_m==null?null:Number(t.range_m)
+   range:t.vrf_valid&&t.vrf_height_m!=null?Number(t.vrf_height_m):null
  });
  wsTrail.push({x_mm:Number(t.x_mm||0),y_mm:Number(t.y_mm||0),z_mm:Number(t.z_mm||0)});
  if(wsHistory.length>WS_MAX_POINTS)wsHistory.splice(0,wsHistory.length-WS_MAX_POINTS);

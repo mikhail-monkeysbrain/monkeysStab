@@ -5062,6 +5062,22 @@ int main(int argc,char** argv){
             <<",\"inliers\":"<<s.inliers
             <<",\"range_m\":"<<jsonNumber(lm)
             <<",\"range_age_ms\":"<<jsonNumber(lage)
+            <<",\"vrf_height_m\":"<<(
+                vs_fresh && std::isfinite(vs.height_m)
+                ? jsonNumber(vs.height_m)
+                : "null")
+            <<",\"vrf_age_ms\":"<<(
+                vs.update_ns>0 && vs_age_ns>=0
+                ? jsonNumber(static_cast<double>(vs_age_ns)/1e6)
+                : "null")
+            <<",\"vrf_valid\":"<<(
+                vs_fresh && std::isfinite(vs.height_m)
+                ? "true" : "false")
+            <<",\"vrf_source\":\""<<(
+                vs_fresh && std::isfinite(vs.height_m)
+                ? (vs.baro ? "BARO" : "CV50")
+                : "INVALID")<<"\""
+
             <<",\"armed\":"<<(arm_ok&&arm_now?"true":"false")
             <<",\"ekf_valid\":"<<(efresh?"true":"false")
             <<",\"x\":"<<jsonNumber(ep.x)

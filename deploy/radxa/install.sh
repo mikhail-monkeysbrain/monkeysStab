@@ -160,8 +160,20 @@ install -o root -g root -m 0644 \
     "$DEPLOY/monkeysstab.service" \
     /etc/systemd/system/monkeysstab.service
 
+echo "=== INSTALL HARDWARE PROFILE ==="
+
+install -d -o root -g root -m 0755 \
+    /etc/systemd/system/monkeysstab.service.d
+
+install -o root -g root -m 0644 \
+    "$DEPLOY/hardware.conf" \
+    /etc/systemd/system/monkeysstab.service.d/50-hardware.conf
+
 systemctl daemon-reload
+systemctl enable monkeysstab.service
 
 echo "=== INSTALL COMPLETE ==="
-echo "Configure UART overlays and camera first."
+echo "Required UART overlays:"
+cat "$DEPLOY/required_overlays.txt"
+echo "Configure missing overlays using rsetup before reboot."
 echo "Start manually: sudo systemctl enable --now monkeysstab.service"
