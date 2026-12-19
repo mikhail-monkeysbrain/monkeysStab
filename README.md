@@ -1,22 +1,22 @@
 # MonkeysStab — Radxa ROCK 5C
 
-## 1. Назначение ветки radxa
+## 1. Назначение ветки radxa+maten
 
-Порт MonkeysStab на Radxa ROCK 5C (RK3588, ARM64).
-
-Дата фиксации рабочей конфигурации: 13.12.2026.
+Вариант MonkeysStab для Radxa ROCK 5C (RK3588, ARM64)
+с управлением GEPRC MATEN 3.3G 5W VTX PRO по IRC Tramp.
 
 Компоненты:
-
 - C++ Optical Flow runtime;
 - Virtual Rangefinder;
-- MAVLink router;
-- Web UI;
-- SmartAudio V2.1;
+- MAVLink router и Web UI;
+- GEPRC MATEN 3.3G 5W VTX PRO;
+- IRC Tramp через GPIO22;
 - RC10 — управление частотой VTX;
 - RC11 — управление мощностью VTX;
-- OSD-индикация JTVTX;
-- systemd-автозагрузка.
+- отдельный JTZero VTX OSD daemon.
+
+SmartAudio из базовой ветки radxa в этой конфигурации
+не используется.
 
 ## 2. Проверенное окружение
 
@@ -46,22 +46,17 @@
 |---|---|
 | Corvon CV50 | /dev/ttyS6 |
 | Flight Controller | /dev/ttyS8, 460800 baud |
-| VTX SmartAudio | GPIO1_B5, физический Pin 22 |
-| VTX pinmux | UART7-M2 |
+| GEPRC MATEN 3.3G 5W VTX PRO | GPIO22, IRC Tramp |
 | Камера | USB V4L2 |
 
-VTX RUSH MAX SOLO подключён к Pin 22 через
-последовательный резистор 1 кОм и общий GND.
+Управление VTX выполняется программным однопроводным
+интерфейсом IRC Tramp через GPIO22.
 
-Базовый pinmux — UART7-M2. Проверенная версия SmartAudio
-временно переводит Pin 22 в GPIO и выполняет программную
-передачу и приём. После транзакции исходный pinmux
-восстанавливается.
+Аппаратный UART7 SmartAudio и протокол SmartAudio V2.1
+в данной конфигурации не используются.
 
-Аппаратный UART7 TX/RX для SmartAudio в этой версии
-не используется. Pin 33 не подключается к VTX.
-
-IRC Tramp пока не портирован на RK3588.
+Bridge взаимодействует с установленными привилегированными
+Tramp wrappers, а не обращается к GPIO напрямую.
 
 ## 4. Подготовка чистого образа
 
@@ -143,6 +138,13 @@ sudo reboot
 ```bash
 ls -l /dev/ttyS6 /dev/ttyS7 /dev/ttyS8
 ```
+
+> **Важно для radxa+maten:** приведённый ниже `install.sh`
+относится к базовой конфигурации `radxa`. Он устанавливает
+SmartAudio-компоненты и старый OSD sender. Не используйте
+его для обновления действующей системы MATEN: он не
+устанавливает новую Tramp-интеграцию и отдельную службу
+`jtzero-vtx-osd.service`.
 
 ## 6. Автоматическая установка и компиляция
 
@@ -499,7 +501,7 @@ MONKEYS_FAST_RESTART=1 отдельно не включать без
 После любых изменений C++ исходников обязательно
 пересобрать кешированный бинарник.
 
-## 11. Сборка SmartAudio отдельно
+## 11. SmartAudio — только базовая ветка radxa
 
 ```bash
 cd /home/vio/monkeysStab_radxa
@@ -555,7 +557,7 @@ RC11: управление установленной мощностью.
 Использовать разрешённые частоты и мощности,
 соответствующие требованиям места эксплуатации.
 
-## 13. OSD
+## 13. Старый OSD sender — только базовая ветка radxa
 
 Для работы JTVTX необходима совместимая модифицированная
 прошивка ArduPilot, поддерживающая этот элемент.
@@ -607,7 +609,7 @@ curl -s http://127.0.0.1:8080/api/vtx/state \
 загрузки sender может использовать сохранённые данные
 предыдущего сеанса.
 
-## 14. Проверка после перезагрузки
+## 14. Проверка после перезагрузки — базовая ветка radxa
 
 ```bash
 sudo reboot
@@ -678,19 +680,16 @@ ls -l /dev/v4l/by-id/
 
 ## 16. Известные ограничения
 
-- В Web API пока сохраняются исторические поля
-  GPIO12_ONEWIRE и power_control_available=false.
-  Управление SmartAudio через RC11 испытано.
-- Используется GPIO bitbang на физическом Pin 22.
-- IRC Tramp для RK3588 требует портирования.
-- Восстановлен sender JTVTX, а не все функции
-  оригинального OSD sender Raspberry Pi.
-- Полное развёртывание на втором чистом образе
-  ещё предстоит проверить.
-- Стендовые испытания не являются подтверждением
-  готовности к полёту.
+- В конфигурации `radxa+maten` используется GEPRC MATEN 3.3G 5W VTX PRO с IRC Tramp через GPIO22.
+- RC10 управляет частотой VTX, RC11 — мощностью.
+- `vtx_web_bridge.py` взаимодействует с привилегированными Tramp wrappers.
+- Подтверждённое состояние VTX: `/home/radxa/jtzero_vtx_state.json`.
+- `jtzero_vtx_osd_daemon.py` передаёт состояние VTX через MAVLink DATA96, type 78.
+- `jtzero-vtx-osd.service` развёрнута отдельно на рабочей системе; unit-файл службы в репозитории отсутствует.
+- SmartAudio и `jtzero_osd_sender_v2.py` относятся к базовой ветке `radxa`, а не к конфигурации MATEN.
+- Стендовые испытания не подтверждают готовность к полёту.
 
-## 17. Обновление исходников
+## 17. Обновление базовой ветки radxa
 
 На остановленном стенде:
 
