@@ -2469,7 +2469,7 @@ window.addEventListener('resize',()=>{let vm=window.visualizationMode||'simple';
 </script>
 <!-- VTX_WEB_INTEGRATION_V1 -->
 <section id="vtxPanel" style="margin:16px;padding:16px;border:1px solid #667;border-radius:10px;background:#171d27;color:#fff;font:14px sans-serif">
-  <strong>VTX — SmartAudio / IRC Tramp (GPIO12)</strong>
+  <strong>VTX — GEPRC MATEN 3.3G IRC Tramp (GPIO22)</strong>
   <div id="vtxStatus" style="margin:12px 0">Не опрошен</div>
   <label>Бэнд <select id="vtxBand" onchange="vtxUpdateChannels()"></select></label>
   <label style="margin-left:12px">Канал <select id="vtxChannel" onchange="vtxUpdateFrequency()"></select></label>
@@ -2484,11 +2484,12 @@ window.addEventListener('resize',()=>{let vm=window.visualizationMode||'simple';
 </section>
 <script>
 const VTX_BANDS = Object.freeze({
-  A: [5865,5845,5825,5805,5785,5765,5745,5725],
-  B: [5733,5752,5771,5790,5809,5828,5847,5866],
-  E: [5705,5685,5665,5645,5885,5905,5925,5945],
-  F: [5740,5760,5780,5800,5820,5840,5860,5880],
-  R: [5658,5695,5732,5769,5806,5843,5880,5917]
+  JT3G: [
+    3083,3114,3145,3207,3238,3269,
+    3255,3275,3295,3315,3335,
+    3170,3345,3420,3495,
+    3380,3405,3455,3480,3350
+  ]
 });
 const vtxBandSelect = document.getElementById('vtxBand');
 for (const band of Object.keys(VTX_BANDS)) {
@@ -2515,7 +2516,7 @@ function vtxUpdateFrequency() {
 }
 function vtxSelectFrequency(frequency) {
   // 5880 MHz belongs to F8 and R7; prefer Raceband for unambiguous readback.
-  const order = ['R', 'A', 'B', 'E', 'F'];
+  const order = ['JT3G'];
   for (const band of order) {
     const index = VTX_BANDS[band].indexOf(Number(frequency));
     if (index !== -1) {
@@ -2529,7 +2530,7 @@ function vtxSelectFrequency(frequency) {
   document.getElementById('vtxChannel').value = '';
   return false;
 }
-vtxBandSelect.value = 'R';
+vtxBandSelect.value = 'JT3G';
 vtxUpdateChannels('1');
 
 async function vtxRequest(path, options) {
@@ -2559,7 +2560,7 @@ async function vtxRefresh() {
       document.querySelector('button[onclick="vtxApplyPower()"]').title =
         'SET POWER пока не подтверждён на оборудовании';
     } else {
-      for (const raw of [25,100,200,400,600]) {
+      for (const raw of [25,200,1600,5000]) {
         select.add(new Option(String(raw) + ' Tramp raw', String(raw)));
       }
       select.value = String(j.power_setting_raw);
@@ -2571,7 +2572,7 @@ async function vtxRefresh() {
 }
 async function vtxWrite(path, payload) {
   const msg = document.getElementById('vtxMessage');
-  if (!confirm('Изменить настройку передатчика Foxeer?')) return;
+  if (!confirm('Изменить настройку передатчика GEPRC MATEN 3.3G?')) return;
   msg.textContent = 'Отправка команды…';
   try {
     const result = await vtxRequest(path, {
@@ -2782,11 +2783,12 @@ def ips():
 # This worker never runs IRC Tramp transactions in the UDP telemetry thread.
 
 _RC10_VTX_BANDS = {
-    "A": (5865,5845,5825,5805,5785,5765,5745,5725),
-    "B": (5733,5752,5771,5790,5809,5828,5847,5866),
-    "E": (5705,5685,5665,5645,5885,5905,5925,5945),
-    "F": (5740,5760,5780,5800,5820,5840,5860,5880),
-    "R": (5658,5695,5732,5769,5806,5843,5880,5917),
+    "JT3G": (
+        3083, 3114, 3145, 3207, 3238, 3269,
+        3255, 3275, 3295, 3315, 3335,
+        3170, 3345, 3420, 3495,
+        3380, 3405, 3455, 3480, 3350,
+    ),
 }
 
 _RC10_VTX_SEQUENCE = [
@@ -2796,7 +2798,7 @@ _RC10_VTX_SEQUENCE = [
 ]
 
 _RC10_VTX_PROGRESS = Path(
-    "/home/vio/jtzero_rc10_vtx_progress.json"
+    "/home/radxa/jtzero_rc10_vtx_progress.json"
 )
 
 _rc10_vtx_stop = threading.Event()
@@ -2804,28 +2806,18 @@ _rc10_vtx_thread = None
 
 
 def _rc10_load_position(frequency):
-    # Preserve F8/R7 identity across RPi restarts.
     data = load_json(_RC10_VTX_PROGRESS, {})
     index = data.get("index") if isinstance(data, dict) else None
 
-    if type(index) is int and 0 <= index < 40:
+    if type(index) is int and 0 <= index < len(_RC10_VTX_SEQUENCE):
         if _RC10_VTX_SEQUENCE[index][2] == frequency:
             return index
 
-    matches = [
-        i for i, entry in enumerate(_RC10_VTX_SEQUENCE)
-        if entry[2] == frequency
-    ]
+    for i, entry in enumerate(_RC10_VTX_SEQUENCE):
+        if entry[2] == frequency:
+            return i
 
-    if not matches:
-        return None
-
-    # 5880 MHz is shared by F8 and R7.
-    # Without saved band identity, follow existing Raceband preference.
-    if frequency == 5880:
-        return 38
-
-    return matches[0]
+    return None
 
 
 def _rc10_save_position(index):
@@ -2856,10 +2848,10 @@ def _rc10_change_vtx():
     index = _rc10_load_position(current_freq)
 
     if index is None:
-        # Unknown current frequency: enter cycle at A1.
+        # Unknown current frequency: enter cycle at JT3G channel 1.
         next_index = 0
     else:
-        next_index = (index + 1) % 40
+        next_index = (index + 1) % len(_RC10_VTX_SEQUENCE)
 
     band, channel, target_freq = _RC10_VTX_SEQUENCE[next_index]
 
@@ -2876,12 +2868,11 @@ def _rc10_change_vtx():
     # set_frequency() already performs a confirmed Tramp transaction.
     # Verify the updated shared state used by the OSD sender.
     confirmed = load_json(
-        Path("/home/vio/jtzero_vtx_state.json"), {}
+        Path("/home/radxa/jtzero_vtx_state.json"), {}
     )
 
     if (
-        confirmed.get("source") not in
-            ("IRC_TRAMP_CONFIRMED", "SMARTAUDIO_V21_CONFIRMED")
+        confirmed.get("source") != "IRC_TRAMP_CONFIRMED"
         or confirmed.get("frequency_mhz") != target_freq
     ):
         raise RuntimeError(
@@ -3005,7 +2996,7 @@ def stop_rc10_vtx():
 # RC11 wheel controls VTX power only; DISARMED only.
 # Tramp operations run outside the UDP telemetry thread.
 
-_RC11_POWER_RAW = (25, 100, 200, 400, 600)
+_RC11_POWER_RAW = (25, 200, 1600, 5000, 5000)
 _RC11_BOUNDARIES = (1200, 1400, 1600, 1800)
 
 _rc11_vtx_stop = threading.Event()
@@ -3055,7 +3046,7 @@ def _rc11_set_power(zone):
     # The confirmed setter performs its own before/after UART reads.
     # Avoid a redundant blocking Tramp snapshot here.
     cached = load_json(
-        Path("/home/vio/jtzero_vtx_state.json"), {}
+        Path("/home/radxa/jtzero_vtx_state.json"), {}
     )
     current = cached.get("power_setting_raw", "?")
 
@@ -3186,91 +3177,7 @@ def stop_rc11_vtx():
 
 # ===== END JTZERO_RC11_VTX_POWER_V1 =====
 
-# ===== JTZero VTX OSD supervisor =====
-# Separate from Tramp control. Sends confirmed telemetry only.
-import threading as _jt_vtx_threading
-
-_jt_vtx_proc = None
-_jt_vtx_thread = None
-_jt_vtx_stop = _jt_vtx_threading.Event()
-
-def _jt_vtx_spawn():
-    global _jt_vtx_proc
-
-    python = "/home/vio/mavlink-test-venv/bin/python"
-    sender = "/home/vio/jtzero_osd_sender_v2.py"
-    state = "/home/vio/jtzero_vtx_state.json"
-    logfile = "/home/vio/monkeysStab_runs/jtzero_osd_sender_web.log"
-
-    if not (os.path.isfile(python) and os.path.isfile(sender)):
-        print("VTX OSD: sender or Python missing", flush=True)
-        return
-
-    command = [
-        python, "-u", sender,
-        "--endpoint", "tcp:127.0.0.1:5760",
-        "--comp-ready", "0",
-        "--flow", "0",
-        "--vtx-state-file", state,
-        "--repeat",
-    ]
-
-    try:
-        with open(logfile, "a", buffering=1) as log:
-            _jt_vtx_proc = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        print(f"VTX OSD: STARTED PID={_jt_vtx_proc.pid}", flush=True)
-    except Exception as exc:
-        _jt_vtx_proc = None
-        print(f"VTX OSD: START ERROR: {exc}", flush=True)
-
-def _jt_vtx_supervisor():
-    global _jt_vtx_proc
-    while not _jt_vtx_stop.wait(2):
-        proc = _jt_vtx_proc
-        if proc is None or proc.poll() is not None:
-            if proc is not None:
-                print(f"VTX OSD: EXIT {proc.returncode}; restarting", flush=True)
-            if not _jt_vtx_stop.is_set():
-                _jt_vtx_spawn()
-
-def start_vtx_osd_sender():
-    global _jt_vtx_thread
-    if _jt_vtx_thread is not None and _jt_vtx_thread.is_alive():
-        return
-    _jt_vtx_stop.clear()
-    _jt_vtx_spawn()
-    _jt_vtx_thread = _jt_vtx_threading.Thread(
-        target=_jt_vtx_supervisor,
-        name="jtzero-vtx-osd-supervisor",
-        daemon=True,
-    )
-    _jt_vtx_thread.start()
-
-def stop_vtx_osd_sender():
-    global _jt_vtx_proc, _jt_vtx_thread
-    _jt_vtx_stop.set()
-    if _jt_vtx_thread is not None:
-        _jt_vtx_thread.join(timeout=3)
-    _jt_vtx_thread = None
-
-    proc = _jt_vtx_proc
-    _jt_vtx_proc = None
-    if proc is not None and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    print("VTX OSD: STOPPED", flush=True)
-
-# ===== End JTZero VTX OSD supervisor =====
+# JTZero VTX OSD is managed exclusively by jtzero-vtx-osd.service.
 
 def _web_shutdown_signal(signum,frame):
     # SIGTERM must run the normal finally cleanup instead of orphaning the
@@ -3303,7 +3210,6 @@ if __name__=="__main__":
         finally:
             probe.close()
         ensure_router()
-        start_vtx_osd_sender()
         start_rc10_vtx()
         start_rc11_vtx()
         start_live_udp_listener()
@@ -3343,7 +3249,6 @@ if __name__=="__main__":
         stop_fc_blackbox()
         stop_rc11_vtx()
         stop_rc10_vtx()
-        stop_vtx_osd_sender()
         # MAVLink router is a shared FC transport, not a Web UI resource.
         # It is launched in its own session by ensure_router(); leave it
         # running across Web UI restarts so FC/MP/other clients stay online.
