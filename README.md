@@ -80,7 +80,7 @@ sudo usermod -aG dialout,video vio
 
 ```bash
 sudo -u vio -H git clone \
-    --branch radxa \
+    --branch radxa+maten \
     --single-branch \
     https://github.com/mikhail-monkeysbrain/monkeysStab.git \
     /home/vio/monkeysStab_radxa
@@ -146,7 +146,7 @@ SmartAudio-компоненты и старый OSD sender. Не использ�
 устанавливает новую Tramp-интеграцию и отдельную службу
 `jtzero-vtx-osd.service`.
 
-## 6. Автоматическая установка и компиляция
+## 6. Автоматическая установка базовой ветки radxa
 
 Установщик предназначен для чистого образа, на котором
 производственный runtime ещё не запущен.
@@ -204,7 +204,7 @@ sudo usermod -aG dialout,video vio
 
 ```bash
 sudo -u vio -H git clone \
-    --branch radxa --single-branch \
+    --branch radxa+maten --single-branch \
     https://github.com/mikhail-monkeysbrain/monkeysStab.git \
     /home/vio/monkeysStab_radxa
 
@@ -300,19 +300,30 @@ deploy/radxa/va_shadow/va_frame_export.hpp
 
 Общие заголовки находятся в src/.
 
-### 7.8. Полная автоматическая установка
+### 7.8. Установка конфигурации radxa+maten
 
-После настройки аппаратных интерфейсов согласно предыдущим
-разделам выполнить:
+Полностью воспроизводимая автоматическая установка MATEN
+в текущей версии репозитория пока не реализована.
 
-```bash
-cd /home/vio/monkeysStab_radxa
+`deploy/radxa/install.sh` предназначен для базовой ветки
+`radxa`. Он устанавливает SmartAudio-компоненты и старый
+OSD sender. Для MATEN его запуск не является процедурой
+установки и не обеспечивает работоспособность VTX.
 
-sudo bash deploy/radxa/install.sh
-```
+Для конфигурации MATEN необходимы:
 
-Установщик самостоятельно выполняет сборку обоих рантаймов.
-Предварительная ручная компиляция необязательна.
+- собранные и установленные Tramp wrappers
+  `tramp_read_live` и `tramp_write_live`;
+- правила sudoers, разрешающие bridge запускать wrappers
+  через `sudo -n`;
+- корректные права на файл состояния VTX;
+- установленный `jtzero_vtx_osd_daemon.py`;
+- отдельная systemd-служба `jtzero-vtx-osd.service`;
+- корректные пути импорта `rock5c_tramp_driver.py`.
+
+Эти компоненты не устанавливаются текущим `install.sh`.
+До появления полной процедуры развёртывания установка
+MATEN требует отдельной настройки перечисленных зависимостей.
 
 ### 7.9. Отключение автоматического сна
 
@@ -344,6 +355,7 @@ systemctl is-active monkeysstab.service
 
 pgrep -af monkeysstab_optical_flow
 pgrep -af mavlink_wifi_router
+# Только для базовой ветки radxa:
 pgrep -af jtzero_osd_sender_v2.py
 
 sudo journalctl -u monkeysstab.service -n 100 --no-pager
@@ -392,11 +404,16 @@ ls -l /dev/v4l/by-id/
 
 - config/runtime.json;
 - config/mount_geometry.json;
-- config/ov9281_current_mount.yaml;
+- config/ov7251_current_mount.yaml;
 - config/fc_profile.json, если он используется;
 - соответствие калибровки реально установленной камере;
 - соответствие геометрии фактическому монтажу.
 
+В текущей конфигурации hardware.conf выбирает OV7251,
+но config/mount_geometry.json всё ещё содержит OV9281
+и TF-Luna. Это известное расхождение конфигурации.
+До согласования camera geometry, калибровки и реального
+дальномера нельзя считать геометрию подтверждённой.
 Не использовать старую калибровку как универсальную
 для другой камеры или изменённой геометрии.
 
@@ -422,6 +439,23 @@ Environment=MONKEYS_LUNA=/dev/ttyS6
 Environment=MONKEYS_LOCAL_GUI=0
 Environment=MONKEYS_WEB_PORT=8080
 ```
+
+Дополнительные параметры из `deploy/radxa/hardware.conf`:
+
+```ini
+Environment=MONKEYS_CAMERA_YAML=/home/vio/monkeysStab_radxa/config/ov7251_current_mount.yaml
+Environment=MONKEYS_FOCAL_SCALE=1.0
+Environment=MONKEYS_FEATURE_ROI=0.0 0.0 1.0 1.0
+Environment=MONKEYS_MAX_FEATURES=500
+Environment=MONKEYS_RANGE_PROTOCOL=corvon
+Environment=MONKEYS_RADXA_PREBUILT=0
+Environment=MONKEYS_FAST_RESTART=1
+ExecStartPre=-/usr/bin/timeout 15s /usr/bin/python3 /home/vio/monkeysStab_radxa/tools/vtx_startup_init.py
+```
+
+Параметры выше показывают содержимое hardware.conf;
+фактическую активность drop-in необходимо проверять
+по полному выводу `systemctl cat monkeysstab.service`.
 
 MONKEYS_LUNA — историческое название переменной порта
 дальномера, на данной платформе это Corvon CV50.
@@ -538,21 +572,61 @@ sudo -u vio python3 tools/smartaudio_driver.py
 
 ## 12. Управление VTX
 
-RC10: одно нажатие — переход к следующему каналу.
+RC10 — управление частотой VTX.
+RC11 — управление мощностью VTX.
 
-RC11: управление установленной мощностью.
+### Таблица частот GEPRC MATEN
 
-Подтверждённые уровни:
+Драйвер `tools/rock5c_tramp_driver.py` содержит 48 позиций IRC Tramp:
 
-| dBm | Номинальные мВт |
+| Канал | A | B | C | D | E | F |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3083 | 3215 | 3170 | 3320 | 3310 | 3330 |
+| 2 | 3114 | 3235 | 3190 | 3345 | 3330 | 3350 |
+| 3 | 3145 | 3255 | 3210 | 3370 | 3355 | 3370 |
+| 4 | 3176 | 3275 | 3230 | 3395 | 3380 | 3390 |
+| 5 | 3207 | 3295 | 3250 | 3420 | 3405 | 3410 |
+| 6 | 3238 | 3315 | 3270 | 3445 | 3430 | 3430 |
+| 7 | 3269 | 3335 | 3290 | 3470 | 3455 | 3450 |
+| 8 | 3300 | 3355 | 3310 | 3495 | 3480 | 3470 |
+
+### Частоты, разрешённые HTTP bridge
+
+`tools/vtx_web_bridge.py` использует отдельный allowlist
+из 20 частот. Остальные частоты из таблицы драйвера
+через HTTP API не принимаются.
+
+| Бэнд | Каналы | Частоты, МГц |
+|---|---|---|
+| A | 1, 2, 3, 5, 6, 7 | 3083, 3114, 3145, 3207, 3238, 3269 |
+| B | 3, 4, 5, 6, 7 | 3255, 3275, 3295, 3315, 3335 |
+| C | 1 | 3170 |
+| D | 2, 5, 8 | 3345, 3420, 3495 |
+| E | 4, 5, 7, 8 | 3380, 3405, 3455, 3480 |
+| F | 2 | 3350 |
+
+### Разрешённая мощность
+
+| Уровень RC11 | Мощность VTX, мВт |
 |---:|---:|
-| 14 | 25 |
-| 27 | 500 |
-| 30 | 1000 |
-| 34 | 2500 |
+| 1 | 25 |
+| 2 | 200 |
+| 3 | 1600 |
+| 4 | 5000 |
+| 5 | 5000 |
 
-Настройки изменяются только при подтверждённом DISARMED
-и проверяются независимым аппаратным readback.
+### Ограничения безопасности
+
+RC10/RC11 используют проверку состояния DISARMED.
+HTTP API `/api/vtx/frequency` и `/api/vtx/power` вызывают
+bridge напрямую. Сам bridge не проверяет DISARMED и свежесть
+телеметрии. Поэтому безопасность HTTP-команд в отношении
+состояния DISARMED не гарантируется.
+
+После записи bridge сравнивает запрошенное значение
+с readback: частота — с `frequency_mhz`, мощность —
+с `power_raw`. Это подтверждение зависит от корректной
+работы внешних Tramp wrappers.
 
 Использовать разрешённые частоты и мощности,
 соответствующие требованиям места эксплуатации.
@@ -609,6 +683,53 @@ curl -s http://127.0.0.1:8080/api/vtx/state \
 загрузки sender может использовать сохранённые данные
 предыдущего сеанса.
 
+## 13.1. MATEN OSD daemon
+
+Для конфигурации `radxa+maten` используется отдельный daemon:
+
+```text
+tools/jtzero_vtx_osd_daemon.py
+```
+
+Daemon передаёт состояние VTX через MAVLink DATA96, type 78.
+Для отображения требуется совместимая модифицированная
+прошивка ArduPilot с поддержкой `OSD1_JTVTX_EN = 1`.
+
+Служба `jtzero-vtx-osd.service` развёртывается отдельно.
+Её unit-файл в текущем репозитории отсутствует; процедура
+установки службы здесь не воспроизводима.
+
+Драйвер `tools/rock5c_tramp_driver.py` содержит таблицу
+частот и валидатор. Он не реализует GPIO-доступ.
+
+`tools/vtx_web_bridge.py` вызывает внешние wrappers:
+
+```text
+/usr/local/libexec/monkeysstab/tramp_read_live
+/usr/local/libexec/monkeysstab/tramp_write_live
+```
+
+Эти wrappers и отдельные правила sudoers для пользователя
+`vio` должны быть установлены вне текущей процедуры
+`deploy/radxa/install.sh`. Файл
+`deploy/radxa/monkeysstab-vtx-radxa` относится к SmartAudio
+и не является sudoers-конфигурацией MATEN.
+
+Файл состояния VTX:
+
+```text
+/home/radxa/jtzero_vtx_state.json
+```
+
+Daemon работает от пользователя `vio`. Необходимо
+обеспечить ему право чтения файла и прохода по каталогам
+`/home/radxa`. Проверка на Radxa:
+
+```bash
+namei -l /home/radxa/jtzero_vtx_state.json
+sudo -u vio test -r /home/radxa/jtzero_vtx_state.json
+```
+
 ## 14. Проверка после перезагрузки — базовая ветка radxa
 
 ```bash
@@ -644,6 +765,29 @@ sudo -u vio bash scripts/fc_control.sh status
 sudo journalctl -u monkeysstab.service -n 80 --no-pager
 ```
 
+## 14.1. Проверка после перезагрузки — radxa+maten
+
+После подключения по SSH проверить службы, daemon и API:
+
+```bash
+systemctl is-active monkeysstab.service
+systemctl is-active jtzero-vtx-osd.service
+pgrep -af jtzero_vtx_osd_daemon.py
+sudo ss -lntp | grep -E '5760|8080'
+curl -s http://127.0.0.1:8080/api/vtx/state | python3 -m json.tool
+```
+
+Проверить журналы:
+
+```bash
+sudo journalctl -u monkeysstab.service -n 80 --no-pager
+sudo journalctl -u jtzero-vtx-osd.service -n 80 --no-pager
+```
+
+Проверить права daemon на файл состояния по разделу 13.1.
+Активная служба сама по себе не подтверждает корректную
+передачу данных на OSD.
+
 ## 15. Типовые ошибки
 
 ### Permission denied /tmp/monkeysstab_tramp_transaction.lock
@@ -655,7 +799,7 @@ sudo chmod 0660 /tmp/monkeysstab_tramp_transaction.lock
 
 Не создавать новый lock от root при штатной работе.
 
-### SmartAudio privileged helper not installed
+### SmartAudio privileged helper not installed — базовая ветка radxa
 
 ```bash
 ls -l /usr/local/libexec/monkeysstab/
@@ -664,8 +808,13 @@ sudo -l -U vio
 
 ### Нет OSD
 
-Проверить наличие sender, pymavlink venv, JSON состояния
-и поддержку OSD1_JTVTX_EN прошивкой FC.
+Для базовой ветки `radxa` проверить старый sender,
+pymavlink venv и JSON состояния.
+
+Для `radxa+maten` проверить `jtzero-vtx-osd.service`,
+процесс `jtzero_vtx_osd_daemon.py`, доступ пользователя
+`vio` к `/home/radxa/jtzero_vtx_state.json` и поддержку
+`OSD1_JTVTX_EN` прошивкой FC.
 
 ### Нет готового C++ бинарника
 
@@ -686,10 +835,13 @@ ls -l /dev/v4l/by-id/
 - Подтверждённое состояние VTX: `/home/radxa/jtzero_vtx_state.json`.
 - `jtzero_vtx_osd_daemon.py` передаёт состояние VTX через MAVLink DATA96, type 78.
 - `jtzero-vtx-osd.service` развёрнута отдельно на рабочей системе; unit-файл службы в репозитории отсутствует.
+- Bridge зависит от внешних `tramp_read_live` и `tramp_write_live`; их установка и MATEN sudoers не автоматизированы текущим `install.sh`.
+- Файл состояния находится в `/home/radxa/jtzero_vtx_state.json`, а daemon работает от `vio`; права на каталог и файл должны быть настроены отдельно.
+- `hardware.conf` выбирает OV7251 и Corvon CV50, тогда как `config/mount_geometry.json` содержит OV9281 и TF-Luna. Геометрию нельзя считать согласованной без отдельной проверки.
 - SmartAudio и `jtzero_osd_sender_v2.py` относятся к базовой ветке `radxa`, а не к конфигурации MATEN.
 - Стендовые испытания не подтверждают готовность к полёту.
 
-## 17. Обновление базовой ветки radxa
+## 17. Обновление — только базовая ветка radxa
 
 На остановленном стенде:
 
@@ -704,3 +856,14 @@ sudo systemctl start monkeysstab.service
 После обновления повторить проверку прочих компонентов
 и аппаратного readback.
 
+
+
+### Обновление конфигурации radxa+maten
+
+Текущий репозиторий не содержит воспроизводимой процедуры
+развёртывания MATEN: unit `jtzero-vtx-osd.service`,
+Tramp wrappers и соответствующие sudoers устанавливаются
+отдельно. Не используйте `deploy/radxa/install.sh` для
+обновления действующей конфигурации MATEN. Перед обновлением
+необходимо отдельно сверить `WorkingDirectory` и пути
+фактически установленных служб с обновляемой копией репозитория.
