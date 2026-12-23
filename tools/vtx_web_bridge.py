@@ -21,12 +21,12 @@ def _call(script, *args):
     return result
 
 
-STATE_FILE = Path('/home/vio/jtzero_vtx_state.json')
+STATE_FILE = Path('/tmp/jtzero_vtx_state.json')
 
 def _save_state(frequency, power):
     import os
     import time
-    if not isinstance(frequency, int) or not 5100 <= frequency <= 6000:
+    if not isinstance(frequency, int) or not 3000 <= frequency <= 6000:
         return
     if not isinstance(power, int) or not 0 <= power <= 65535:
         return
@@ -76,10 +76,34 @@ _tramp_state = state
 _tramp_set_frequency = set_frequency
 _tramp_set_power = set_power
 
+def _gpio17_state():
+    from rc10_channels import FREQUENCIES
+
+    result = _call("tramp_gpio17_read.py")
+    frequency = result.get("frequency_mhz")
+    power = result.get("power_setting_raw")
+
+    if type(frequency) is not int or frequency not in FREQUENCIES:
+        raise RuntimeError("GPIO17 read returned frequency outside RC10 whitelist")
+    if type(power) is not int:
+        raise RuntimeError("GPIO17 read returned invalid power value")
+
+    result.update({
+        "ok": True,
+        "source": "IRC_TRAMP_CONFIRMED",
+        "protocol": "IRC_TRAMP",
+        "transport": "GPIO17_ONEWIRE",
+        "power_control_available": True,
+        "frequency_control_available": True,
+    })
+    _save_state(frequency, power)
+    return result
+
+
 def _protocol():
-    value = _vtx_os.environ.get("MONKEYS_VTX_PROTOCOL", "SMARTAUDIO").upper()
-    if value not in ("SMARTAUDIO", "TRAMP"):
-        raise ValueError("MONKEYS_VTX_PROTOCOL must be SMARTAUDIO or TRAMP")
+    value = _vtx_os.environ.get("MONKEYS_VTX_PROTOCOL", "GPIO17_TRAMP").upper()
+    if value not in ("SMARTAUDIO", "TRAMP", "GPIO17_TRAMP"):
+        raise ValueError("MONKEYS_VTX_PROTOCOL must be SMARTAUDIO, TRAMP or GPIO17_TRAMP")
     return value
 
 def _smart_state():
@@ -101,25 +125,92 @@ def _smart_state():
     return result
 
 def state():
-    if _protocol() == "TRAMP":
+    protocol = _protocol()
+    if protocol == "GPIO17_TRAMP":
+        return _gpio17_state()
+    if protocol == "TRAMP":
         return _tramp_state()
     return _smart_state()
 
-def set_frequency(freq):
-    if _protocol() == "TRAMP":
+def set_frequency(freq, *, rc10=False):
+    protocol = _protocol()
+
+    if protocol == "GPIO17_TRAMP":
+        from rc10_channels import FREQUENCIES
+        from vtx_fc_safety import require_disarmed
+
+        if type(freq) is not int or freq not in FREQUENCIES:
+            raise ValueError("Frequency is not in RC10 whitelist")
+
+        # RC10 is a ground-station switch and works in both ARM states.
+        # Manual Web API frequency changes retain the DISARMED interlock.
+        if not rc10:
+            require_disarmed()
+
+        result = _call("tramp_gpio17_write.py", "--freq", freq)
+        confirmed = _gpio17_state()
+
+        if confirmed.get("frequency_mhz") != freq:
+            raise RuntimeError("GPIO17 frequency readback does not match target")
+
+        result["readback"] = confirmed
+        return result
+
+    if protocol == "TRAMP":
         from vtx_fc_safety import require_disarmed
         require_disarmed()
         return _tramp_set_frequency(freq)
+
     from smartaudio_set_confirmed import set_frequency as smart_set
     result = smart_set(freq)
     _smart_state()
     return result
 
 def set_power(power):
-    if _protocol() == "TRAMP":
+    protocol = _protocol()
+
+    if protocol == "GPIO17_TRAMP":
+        if type(power) is not int or power not in (25, 200, 1600, 5000):
+            raise ValueError("Allowed GPIO17 Tramp power values: 25, 200, 1600, 5000")
+
+        result = _call("tramp_gpio17_power.py", "--power", power)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise RuntimeError("GPIO17 Tramp power command was not confirmed")
+
+        # The GPIO17 power helper already writes P and verifies the
+        # subsequent Tramp v response. Do not perform a second hardware read.
+        if result.get("power_setting_raw") != power or result.get("confirmed") is not True:
+            raise RuntimeError("GPIO17 Tramp power confirmation mismatch")
+
+        cached = {}
+        try:
+            cached = json.loads(STATE_FILE.read_text())
+        except (OSError, ValueError):
+            pass
+
+        frequency = cached.get("frequency_mhz")
+        if type(frequency) is not int:
+            snapshot = _gpio17_state()
+            frequency = snapshot.get("frequency_mhz")
+
+        _save_state(frequency, power)
+
+        return {
+            "ok": True,
+            "after": {
+                "frequency_mhz": frequency,
+                "power_raw": power,
+                "power_setting_raw": power,
+            },
+            "protocol": "IRC_TRAMP",
+            "transport": "GPIO17_ONEWIRE",
+        }
+
+    if protocol == "TRAMP":
         from vtx_fc_safety import require_disarmed
         require_disarmed()
         return _tramp_set_power(power)
+
     from smartaudio_set_confirmed import set_power as smart_set_power
     result = smart_set_power(power)
     _smart_state()

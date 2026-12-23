@@ -75,6 +75,7 @@ case "$RUNTIME_VARIANT" in
   standard)
     CACHED_BIN="$CACHE_DIR/monkeysstab_optical_flow"
     unset MONKEYS_VA_FRAME_PATH
+    USE_CACHED_BINARY=1
     ;;
   va_shadow)
     CACHED_BIN="$CACHE_DIR/monkeysstab_optical_flow_va_v01"

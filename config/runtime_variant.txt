@@ -1,1 +1,1 @@
-va_shadow
+standard

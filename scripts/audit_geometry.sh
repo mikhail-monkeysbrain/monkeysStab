@@ -60,5 +60,5 @@ if failed:
     for s in failed: print("  "+s)
     raise SystemExit(1)
 print("RESULT: PASS")
-print("Геометрия FC соответствует текущему монтажу OV9281 + TF-Luna.")
+print("Геометрия FC соответствует текущей конфигурации OV7251 + BARO + Corvon CV50.")
 PY

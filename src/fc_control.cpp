@@ -83,6 +83,7 @@ static bool waitHb(int fd,Hb* out,int timeout_ms){
 static const char* modeName(uint32_t m){
   switch(m){
     case 0:return "Stabilize";
+    case 1:return "Acro";
     case 4:return "Guided";
     case 9:return "Land";
     case 16:return "PosHold";

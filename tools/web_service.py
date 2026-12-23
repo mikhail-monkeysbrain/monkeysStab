@@ -22,7 +22,7 @@ from urllib.parse import urlparse, parse_qs, quote
 
 ROOT=Path(__file__).resolve().parents[1]
 CONFIG=ROOT/"config"/"runtime.json"
-GEOMETRY=ROOT/"config"/"mount_geometry.json"
+GEOMETRY=Path(os.environ.get("MONKEYS_GEOMETRY_JSON", str(ROOT/"config"/"mount_geometry.json")))
 FC_PROFILE=ROOT/"config"/"fc_profile.json"
 RUN_ROOT=Path(os.environ.get("MONKEYS_RUN_ROOT", str(Path.home()/"monkeysStab_runs")))
 WEB_LOG=RUN_ROOT/"web_runtime.log"
@@ -39,6 +39,7 @@ DEFAULTS={
 
 _lock=threading.RLock()
 _proc=None
+EXTERNAL_RUNTIME=False
 _log_handle=None
 _runtime_started_wall=0.0
 _runtime_test_duration_s=0.0
@@ -191,8 +192,54 @@ def save_config(d):
     os.replace(tmp,CONFIG)
     return d
 
+def external_runtime_pid():
+    if not EXTERNAL_RUNTIME:
+        return None
+    try:
+        active = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "monkeysstab-rpi4.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2
+        ).returncode == 0
+    except Exception:
+        active = False
+
+    if not active:
+        return None
+
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\\0", b" ").decode(
+                "utf-8", "ignore"
+            )
+            comm = (entry / "comm").read_text(
+                encoding="utf-8", errors="ignore"
+            ).strip()
+            if (
+                "monkeysstab_optical_flow" in cmd
+                and "monkeysStab_rpi4" in cmd
+                and comm.startswith("monkeysstab_opt")
+            ):
+                return int(entry.name)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def runtime_pid():
+    if EXTERNAL_RUNTIME:
+        return external_runtime_pid()
+    with _lock:
+        return _proc.pid if _proc is not None and _proc.poll() is None else None
+
+
 def running():
     global _proc
+    if EXTERNAL_RUNTIME:
+        return external_runtime_pid() is not None
     with _lock:
         return _proc is not None and _proc.poll() is None
 
@@ -2469,68 +2516,75 @@ window.addEventListener('resize',()=>{let vm=window.visualizationMode||'simple';
 </script>
 <!-- VTX_WEB_INTEGRATION_V1 -->
 <section id="vtxPanel" style="margin:16px;padding:16px;border:1px solid #667;border-radius:10px;background:#171d27;color:#fff;font:14px sans-serif">
-  <strong>VTX — SmartAudio / IRC Tramp (GPIO12)</strong>
+  <strong>VTX — IRC Tramp GPIO17 (3.3 GHz)</strong>
   <div id="vtxStatus" style="margin:12px 0">Не опрошен</div>
   <label>Бэнд <select id="vtxBand" onchange="vtxUpdateChannels()"></select></label>
   <label style="margin-left:12px">Канал <select id="vtxChannel" onchange="vtxUpdateFrequency()"></select></label>
   <span id="vtxSelectedFrequency" style="margin-left:12px">— МГц</span>
   <button type="button" onclick="vtxApplyFrequency()">Установить частоту</button>
-  <label style="margin-left:12px">Мощность VTX
-    <select id="vtxPower"></select>
-  </label>
-  <button type="button" onclick="vtxApplyPower()">Установить мощность</button>
   <button type="button" onclick="vtxRefresh()">Обновить</button>
   <div id="vtxMessage" style="margin-top:10px" aria-live="polite"></div>
 </section>
 <script>
 const VTX_BANDS = Object.freeze({
-  A: [5865,5845,5825,5805,5785,5765,5745,5725],
-  B: [5733,5752,5771,5790,5809,5828,5847,5866],
-  E: [5705,5685,5665,5645,5885,5905,5925,5945],
-  F: [5740,5760,5780,5800,5820,5840,5860,5880],
-  R: [5658,5695,5732,5769,5806,5843,5880,5917]
+  A: [[1,3083],[2,3114],[3,3145],[5,3207],[6,3238],[7,3269]],
+  B: [[3,3255],[4,3275],[5,3295],[6,3315],[7,3335]],
+  C: [[1,3170]],
+  D: [[2,3345],[5,3420],[8,3495]],
+  E: [[4,3380],[5,3405],[7,3455],[8,3480]],
+  F: [[2,3350]]
 });
 const vtxBandSelect = document.getElementById('vtxBand');
 for (const band of Object.keys(VTX_BANDS)) {
   vtxBandSelect.add(new Option(band, band));
 }
+
 function vtxUpdateChannels(selectedChannel) {
   const band = vtxBandSelect.value;
   const select = document.getElementById('vtxChannel');
-  const previous = selectedChannel || select.value || '1';
+  const entries = VTX_BANDS[band] || [];
+  const previous = selectedChannel || select.value;
+
   select.replaceChildren();
-  VTX_BANDS[band].forEach((frequency, index) => {
-    select.add(new Option((index + 1) + ' — ' + frequency + ' МГц', String(index + 1)));
-  });
-  select.value = previous;
-  if (!select.value) select.value = '1';
+  for (const [channel, frequency] of entries) {
+    select.add(new Option(channel + ' — ' + frequency + ' МГц', String(channel)));
+  }
+
+  select.value = String(previous);
+  if (!select.value && entries.length) {
+    select.value = String(entries[0][0]);
+  }
   vtxUpdateFrequency();
 }
+
 function vtxUpdateFrequency() {
   const band = vtxBandSelect.value;
   const channel = Number(document.getElementById('vtxChannel').value);
-  const frequency = VTX_BANDS[band]?.[channel - 1];
+  const entry = (VTX_BANDS[band] || []).find(([ch]) => ch === channel);
+  const frequency = entry ? entry[1] : null;
   document.getElementById('vtxSelectedFrequency').textContent =
     frequency ? frequency + ' МГц' : '— МГц';
 }
+
 function vtxSelectFrequency(frequency) {
-  // 5880 MHz belongs to F8 and R7; prefer Raceband for unambiguous readback.
-  const order = ['R', 'A', 'B', 'E', 'F'];
-  for (const band of order) {
-    const index = VTX_BANDS[band].indexOf(Number(frequency));
-    if (index !== -1) {
+  for (const [band, entries] of Object.entries(VTX_BANDS)) {
+    const found = entries.find(([, mhz]) => mhz === Number(frequency));
+    if (found) {
       vtxBandSelect.value = band;
-      vtxUpdateChannels(String(index + 1));
+      vtxUpdateChannels(String(found[0]));
       return true;
     }
   }
+
   document.getElementById('vtxSelectedFrequency').textContent =
     'Вне таблицы: ' + frequency + ' МГц';
   document.getElementById('vtxChannel').value = '';
   return false;
 }
-vtxBandSelect.value = 'R';
+
+vtxBandSelect.value = 'A';
 vtxUpdateChannels('1');
+
 
 async function vtxRequest(path, options) {
   const response = await fetch(path, options);
@@ -2542,36 +2596,20 @@ async function vtxRefresh() {
   const msg = document.getElementById('vtxMessage');
   try {
     const j = await vtxRequest('/api/vtx/state');
-    const smart = j.protocol === 'SMARTAUDIO_V21';
     document.getElementById('vtxStatus').textContent =
-      (smart ? 'SmartAudio V2.1' : 'IRC Tramp') + ': ' +
-      j.frequency_mhz + ' МГц; мощность: ' +
-      (smart ? j.current_power_dbm + ' dBm' : j.power_setting_raw + ' raw');
+      'IRC Tramp GPIO17: ' + j.frequency_mhz +
+      ' МГц; мощность: ' + j.power_setting_raw + ' raw (только чтение)';
+
     const mapped = vtxSelectFrequency(j.frequency_mhz);
-    const select = document.getElementById('vtxPower');
-    select.replaceChildren();
-    if (smart) {
-      for (const dbm of j.power_levels_dbm || []) {
-        select.add(new Option(dbm + ' dBm', String(dbm)));
-      }
-      select.value = String(j.current_power_dbm);
-      document.querySelector('button[onclick="vtxApplyPower()"]').disabled = true;
-      document.querySelector('button[onclick="vtxApplyPower()"]').title =
-        'SET POWER пока не подтверждён на оборудовании';
-    } else {
-      for (const raw of [25,100,200,400,600]) {
-        select.add(new Option(String(raw) + ' Tramp raw', String(raw)));
-      }
-      select.value = String(j.power_setting_raw);
-      document.querySelector('button[onclick="vtxApplyPower()"]').disabled = false;
-    }
     msg.textContent = mapped ? 'Состояние прочитано' :
-      'Частота вне таблицы; выберите бэнд и канал для изменения';
-  } catch(e) { msg.textContent = 'Ошибка чтения VTX: ' + e.message; }
+      'Частота вне таблицы RC10; переключение заблокировано';
+  } catch(e) {
+    msg.textContent = 'Ошибка чтения VTX: ' + e.message;
+  }
 }
 async function vtxWrite(path, payload) {
   const msg = document.getElementById('vtxMessage');
-  if (!confirm('Изменить настройку передатчика Foxeer?')) return;
+  if (!confirm('Изменить частоту VTX?')) return;
   msg.textContent = 'Отправка команды…';
   try {
     const result = await vtxRequest(path, {
@@ -2584,15 +2622,16 @@ async function vtxWrite(path, payload) {
 function vtxApplyFrequency() {
   const band = vtxBandSelect.value;
   const channel = Number(document.getElementById('vtxChannel').value);
-  const frequency = VTX_BANDS[band]?.[channel - 1];
+  const entry = (VTX_BANDS[band] || []).find(([ch]) => ch === channel);
+  const frequency = entry ? entry[1] : null;
+
   if (!Number.isInteger(frequency)) {
-    document.getElementById('vtxMessage').textContent = 'Выберите корректный бэнд и канал';
+    document.getElementById('vtxMessage').textContent =
+      'Выберите корректный бэнд и канал';
     return;
   }
+
   vtxWrite('/api/vtx/frequency', {frequency_mhz:frequency});
-}
-function vtxApplyPower() {
-  vtxWrite('/api/vtx/power', {power_raw:Number(document.getElementById('vtxPower').value)});
 }
 // No automatic polling: avoid UART contention with flight operations.
 </script>
@@ -2669,7 +2708,7 @@ class H(BaseHTTPRequestHandler):
                 with _lock:
                     test_duration_s=_runtime_test_duration_s
                     test_remaining_s=max(0.0,_runtime_test_deadline_mono-time.monotonic()) if running() and _runtime_test_deadline_mono>0.0 else None
-                self.send_json({"running":running(),"pid":_proc.pid if running() else None,"transport":"websocket","live_age_ms":age_ms,"ws_clients":len(_ws_clients),"udp_rx":_live_udp_rx,"udp_bad":_live_udp_bad,"runtime_exit":runtime_exit_info(),"test_duration_s":test_duration_s or None,"test_remaining_s":test_remaining_s})
+                self.send_json({"running":running(),"pid":runtime_pid(),"runtime_owner":"systemd" if EXTERNAL_RUNTIME else "web_service","transport":"websocket","live_age_ms":age_ms,"ws_clients":len(_ws_clients),"udp_rx":_live_udp_rx,"udp_bad":_live_udp_bad,"runtime_exit":runtime_exit_info(),"test_duration_s":test_duration_s or None,"test_remaining_s":test_remaining_s})
             elif p=="/api/telemetry":
                 self.send_json(telemetry())
             elif p=="/api/log":
@@ -2714,6 +2753,20 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:self.send_json({"error":str(e)},500)
     def do_POST(self):
         p=urlparse(self.path).path
+        external_allowed = (
+            "/api/zero",
+            "/api/pilot-name",
+            "/api/fc/arm",
+            "/api/fc/disarm",
+            "/api/fc/mode",
+            "/api/vtx/frequency",
+        )
+        if EXTERNAL_RUNTIME and p not in external_allowed:
+            self.send_json({
+                "ok":False,
+                "error":"Команда заблокирована в режиме внешнего systemd-runtime."
+            },403)
+            return
         try:
             if p=="/api/vtx/frequency":  # VTX_WEB_INTEGRATION_V1
                 from vtx_web_bridge import set_frequency
@@ -2781,51 +2834,34 @@ def ips():
 # RC10: one confirmed VTX channel step per button press.
 # This worker never runs IRC Tramp transactions in the UDP telemetry thread.
 
-_RC10_VTX_BANDS = {
-    "A": (5865,5845,5825,5805,5785,5765,5745,5725),
-    "B": (5733,5752,5771,5790,5809,5828,5847,5866),
-    "E": (5705,5685,5665,5645,5885,5905,5925,5945),
-    "F": (5740,5760,5780,5800,5820,5840,5860,5880),
-    "R": (5658,5695,5732,5769,5806,5843,5880,5917),
-}
+from rc10_channels import RC10_CHANNELS as _RC10_VTX_SEQUENCE
 
-_RC10_VTX_SEQUENCE = [
-    (band, channel, frequency)
-    for band, frequencies in _RC10_VTX_BANDS.items()
-    for channel, frequency in enumerate(frequencies, 1)
-]
-
-_RC10_VTX_PROGRESS = Path(
-    "/home/vio/jtzero_rc10_vtx_progress.json"
+_RC10_RUN_ROOT = Path(
+    os.environ.get(
+        "MONKEYS_RUN_ROOT",
+        str(Path.home() / "monkeysStab_runs")
+    )
 )
+_RC10_VTX_PROGRESS = _RC10_RUN_ROOT / "jtzero_rc10_vtx_progress.json"
 
 _rc10_vtx_stop = threading.Event()
 _rc10_vtx_thread = None
 
 
 def _rc10_load_position(frequency):
-    # Preserve F8/R7 identity across RPi restarts.
+    # Actual VTX frequency is authoritative.
     data = load_json(_RC10_VTX_PROGRESS, {})
     index = data.get("index") if isinstance(data, dict) else None
 
-    if type(index) is int and 0 <= index < 40:
+    if type(index) is int and 0 <= index < len(_RC10_VTX_SEQUENCE):
         if _RC10_VTX_SEQUENCE[index][2] == frequency:
             return index
 
-    matches = [
-        i for i, entry in enumerate(_RC10_VTX_SEQUENCE)
-        if entry[2] == frequency
-    ]
-
-    if not matches:
-        return None
-
-    # 5880 MHz is shared by F8 and R7.
-    # Without saved band identity, follow existing Raceband preference.
-    if frequency == 5880:
-        return 38
-
-    return matches[0]
+    return next(
+        (i for i, entry in enumerate(_RC10_VTX_SEQUENCE)
+         if entry[2] == frequency),
+        None,
+    )
 
 
 def _rc10_save_position(index):
@@ -2856,10 +2892,11 @@ def _rc10_change_vtx():
     index = _rc10_load_position(current_freq)
 
     if index is None:
-        # Unknown current frequency: enter cycle at A1.
-        next_index = 0
-    else:
-        next_index = (index + 1) % 40
+        raise RuntimeError(
+            f"Current VTX frequency {current_freq} MHz is not in RC10 whitelist"
+        )
+
+    next_index = (index + 1) % len(_RC10_VTX_SEQUENCE)
 
     band, channel, target_freq = _RC10_VTX_SEQUENCE[next_index]
 
@@ -2867,21 +2904,21 @@ def _rc10_change_vtx():
         latest = dict(_live_latest) if isinstance(_live_latest, dict) else {}
         age = time.time() - _live_last_wall
 
-    # Check DISARMED and fresh telemetry again immediately before writing.
-    if age > 0.5 or latest.get("armed") is not False:
-        raise RuntimeError("FC not confirmed DISARMED or telemetry stale")
+    # RC10 frequency switching is independent of ARM/DISARM.
+    # Fresh FC telemetry is still mandatory before the VTX transaction.
+    if age > 0.5:
+        raise RuntimeError("FC telemetry stale before RC10 VTX transaction")
 
-    result = set_frequency(target_freq)
+    result = set_frequency(target_freq, rc10=True)
 
     # set_frequency() already performs a confirmed Tramp transaction.
     # Verify the updated shared state used by the OSD sender.
     confirmed = load_json(
-        Path("/home/vio/jtzero_vtx_state.json"), {}
+        Path("/tmp/jtzero_vtx_state.json"), {}
     )
 
     if (
-        confirmed.get("source") not in
-            ("IRC_TRAMP_CONFIRMED", "SMARTAUDIO_V21_CONFIRMED")
+        confirmed.get("source") != "IRC_TRAMP_CONFIRMED"
         or confirmed.get("frequency_mhz") != target_freq
     ):
         raise RuntimeError(
@@ -2957,10 +2994,6 @@ def _rc10_vtx_worker():
             high_latched = True
             armed_for_press = False
 
-            if latest.get("armed") is not False:
-                print("RC10 VTX: ignored (FC not DISARMED)", flush=True)
-                continue
-
             try:
                 _rc10_change_vtx()
             except Exception as exc:
@@ -3002,11 +3035,11 @@ def stop_rc10_vtx():
 
 
 # ===== JTZERO_RC11_VTX_POWER_V1 =====
-# RC11 wheel controls VTX power only; DISARMED only.
+# RC11 wheel controls VTX power independently of ARM/DISARM.
 # Tramp operations run outside the UDP telemetry thread.
 
-_RC11_POWER_RAW = (25, 100, 200, 400, 600)
-_RC11_BOUNDARIES = (1200, 1400, 1600, 1800)
+_RC11_POWER_RAW = (25, 200, 1600, 5000, 5000)
+_RC11_BOUNDARIES = (1120, 1400, 1612, 1862)
 
 _rc11_vtx_stop = threading.Event()
 _rc11_vtx_thread = None
@@ -3037,8 +3070,8 @@ def _rc11_set_power(zone):
             live = dict(_live_latest) if isinstance(_live_latest, dict) else {}
             age = time.time() - _live_last_wall
 
-        if age > 0.5 or live.get("armed") is not False:
-            raise RuntimeError("RC11: FC armed or telemetry stale")
+        if age > 0.5:
+            raise RuntimeError("RC11: FC telemetry stale")
 
         result = set_power(target)
         after = result.get("after", {})
@@ -3055,7 +3088,7 @@ def _rc11_set_power(zone):
     # The confirmed setter performs its own before/after UART reads.
     # Avoid a redundant blocking Tramp snapshot here.
     cached = load_json(
-        Path("/home/vio/jtzero_vtx_state.json"), {}
+        Path("/tmp/jtzero_vtx_state.json"), {}
     )
     current = cached.get("power_setting_raw", "?")
 
@@ -3067,8 +3100,8 @@ def _rc11_set_power(zone):
         live = dict(_live_latest) if isinstance(_live_latest, dict) else {}
         age = time.time() - _live_last_wall
 
-    if age > 0.5 or live.get("armed") is not False:
-        raise RuntimeError("RC11 VTX: FC armed or telemetry stale")
+    if age > 0.5:
+        raise RuntimeError("RC11 VTX: FC telemetry stale")
 
     result = set_power(target)
 
@@ -3092,6 +3125,7 @@ def _rc11_vtx_worker():
     selected = None
     candidate = None
     candidate_since = 0.0
+    baseline_required = True
 
     while not _rc11_vtx_stop.wait(0.05):
         with _lock:
@@ -3105,6 +3139,7 @@ def _rc11_vtx_worker():
         if live is None or age > 0.5:
             selected = None
             candidate = None
+            baseline_required = True
             continue
 
         try:
@@ -3116,6 +3151,7 @@ def _rc11_vtx_worker():
         if not 900 <= pwm <= 2100:
             selected = None
             candidate = None
+            baseline_required = True
             continue
 
         zone = _rc11_zone_hysteresis(pwm, selected)
@@ -3131,7 +3167,7 @@ def _rc11_vtx_worker():
             candidate_since = now
             continue
 
-        if now - candidate_since < 0.3:
+        if now - candidate_since < 0.05:
             continue
 
         # Consume the new stable position exactly once.
@@ -3139,14 +3175,11 @@ def _rc11_vtx_worker():
         selected = zone
         candidate = None
 
-        if live.get("armed") is not False:
-            print("RC11 VTX: ignored (FC ARMED)", flush=True)
-            continue
-
-        # Initial stable wheel position does not trigger a command.
-        if not getattr(_rc11_vtx_worker, "_initialized", False):
-            _rc11_vtx_worker._initialized = True
-            print(f"RC11 VTX: initial zone={zone + 1}", flush=True)
+        # First stable position after startup or telemetry recovery
+        # becomes baseline; it must not trigger a VTX command.
+        if baseline_required:
+            baseline_required = False
+            print(f"RC11 VTX: baseline zone={zone + 1}", flush=True)
             continue
 
         try:
@@ -3163,7 +3196,6 @@ def start_rc11_vtx():
         return
 
     _rc11_vtx_stop.clear()
-    _rc11_vtx_worker._initialized = False
 
     _rc11_vtx_thread = threading.Thread(
         target=_rc11_vtx_worker,
@@ -3197,10 +3229,11 @@ _jt_vtx_stop = _jt_vtx_threading.Event()
 def _jt_vtx_spawn():
     global _jt_vtx_proc
 
-    python = "/home/vio/mavlink-test-venv/bin/python"
-    sender = "/home/vio/jtzero_osd_sender_v2.py"
-    state = "/home/vio/jtzero_vtx_state.json"
-    logfile = "/home/vio/monkeysStab_runs/jtzero_osd_sender_web.log"
+    root = Path(__file__).resolve().parent.parent
+    python = str(root / ".venv/bin/python")
+    sender = str(root / "tools/jtzero_vtx_osd_sender.py")
+    state = "/tmp/jtzero_vtx_state.json"
+    logfile = str(Path.home() / "monkeysStab_runs/jtzero_osd_sender_web.log")
 
     if not (os.path.isfile(python) and os.path.isfile(sender)):
         print("VTX OSD: sender or Python missing", flush=True)
@@ -3282,7 +3315,10 @@ if __name__=="__main__":
     ap=argparse.ArgumentParser()
     ap.add_argument("--host",default="0.0.0.0")
     ap.add_argument("--port",type=int,default=8080)
+    ap.add_argument("--external-runtime",action="store_true",
+                    help="Подключиться к Optical Flow, управляемому monkeysstab-rpi4.service")
     a=ap.parse_args()
+    EXTERNAL_RUNTIME=bool(a.external_runtime)
     signal.signal(signal.SIGTERM,_web_shutdown_signal)
     RUN_ROOT.mkdir(parents=True,exist_ok=True)
     print("="*70)
@@ -3302,47 +3338,58 @@ if __name__=="__main__":
             raise RuntimeError(f"Web UI не может занять {a.host}:{a.port}: {e}") from e
         finally:
             probe.close()
-        ensure_router()
-        start_vtx_osd_sender()
-        start_rc10_vtx()
-        start_rc11_vtx()
-        start_live_udp_listener()
-        start_recovery_watchdog()
-        start_statustext_monitor()
-        try:
-            start_fc_blackbox()
-        except RuntimeError as e:
-            # continuous_fc.csv is diagnostic only.  An orphan logger may
-            # legitimately still own its flock after a previous Web process
-            # was interrupted; do not make the flight runtime unavailable.
-            if "code 3" in str(e):
-                log_event("WARN","FC blackbox уже запущен; продолжаю без второго экземпляра")
-                print("FC blackbox: УЖЕ ЗАПУЩЕН (использую существующий)",flush=True)
-            else:
-                raise
-        log_event("INFO","Web UI запущен")
-        print("MAVLink router: ГОТОВ, Mission Planner UDP 14550",flush=True)
-        # Normal operating mode: starting the Web UI also starts the flight
-        # runtime. start_runtime() already performs the runtime-side startup
-        # checks, so do not add a second preflight/test cycle here.
-        try:
-            start_runtime()
-            print("Flight runtime: АВТОЗАПУСК ГОТОВ",flush=True)
-        except Exception as e:
-            # Keep Web UI alive so the operator can inspect the exact startup
-            # error and retry manually after fixing its cause.
-            log_event("ERROR","Автозапуск flight runtime: "+str(e))
-            print("Flight runtime: АВТОЗАПУСК ОШИБКА: "+str(e),flush=True)
+        if EXTERNAL_RUNTIME:
+            if external_runtime_pid() is None:
+                raise RuntimeError(
+                    "Не найден работающий Optical Flow в monkeysstab-rpi4.service"
+                )
+            _runtime_started_wall=time.time()
+            start_live_udp_listener()
+            start_rc10_vtx()
+            start_rc11_vtx()
+            start_vtx_osd_sender()
+            log_event(
+                "INFO",
+                "Web UI подключён к внешнему systemd-runtime; FC control разрешён через Web UI"
+            )
+            print("External flight runtime: PID",runtime_pid(),flush=True)
+            print("UDP telemetry listener: 127.0.0.1:"+str(LIVE_UDP_PORT),flush=True)
+        else:
+            ensure_router()
+            start_vtx_osd_sender()
+            start_rc10_vtx()
+            start_rc11_vtx()
+            start_live_udp_listener()
+            start_recovery_watchdog()
+            start_statustext_monitor()
+            try:
+                start_fc_blackbox()
+            except RuntimeError as e:
+                if "code 3" in str(e):
+                    log_event("WARN","FC blackbox уже запущен; продолжаю без второго экземпляра")
+                    print("FC blackbox: УЖЕ ЗАПУЩЕН (использую существующий)",flush=True)
+                else:
+                    raise
+            log_event("INFO","Web UI запущен")
+            print("MAVLink router: ГОТОВ, Mission Planner UDP 14550",flush=True)
+            try:
+                start_runtime()
+                print("Flight runtime: АВТОЗАПУСК ГОТОВ",flush=True)
+            except Exception as e:
+                log_event("ERROR","Автозапуск flight runtime: "+str(e))
+                print("Flight runtime: АВТОЗАПУСК ОШИБКА: "+str(e),flush=True)
         ThreadingHTTPServer((a.host,a.port),H).serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        if running(): stop_runtime()
-        stop_statustext_monitor()
-        stop_live_udp_listener()
-        stop_fc_blackbox()
+        if not EXTERNAL_RUNTIME:
+            if running():
+                stop_runtime()
+            stop_statustext_monitor()
+            stop_fc_blackbox()
         stop_rc11_vtx()
         stop_rc10_vtx()
+        stop_live_udp_listener()
         stop_vtx_osd_sender()
         # MAVLink router is a shared FC transport, not a Web UI resource.
         # It is launched in its own session by ensure_router(); leave it
